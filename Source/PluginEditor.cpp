@@ -151,7 +151,7 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	tiltSlider.onValueChange();
 	outputSlider.onValueChange();
 
-	setSize(420, 640);
+	setSize(420, 665);
 	startTimerHz(30);
 }
 
@@ -346,16 +346,6 @@ void BalancerAudioProcessorEditor::paint(juce::Graphics& g)
 		g.drawRoundedRectangle(pillTrack, pillTrack.getHeight() * 0.5f, 1.0f);
 	}
 
-	// Power-ikon ovanpå powerButton
-	{
-		auto pb = powerButton.getBounds().toFloat().reduced(8.0f);
-		g.setColour(isBypassed ? BalancerTheme::textMuted : BalancerTheme::cyanActive);
-		juce::Path pArc;
-		pArc.addCentredArc(pb.getCentreX(), pb.getCentreY(), 6.0f, 6.0f, 0.0f, 0.55f, juce::MathConstants<float>::twoPi - 0.55f, true);
-		g.strokePath(pArc, juce::PathStrokeType(1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
-		g.drawLine(pb.getCentreX(), pb.getCentreY() - 7.5f, pb.getCentreX(), pb.getCentreY() - 1.5f, 1.8f);
-	}
-
 	// A/B-markering
 	{
 		abButton.setButtonText(isStateA ? "A / b" : "a / B");
@@ -376,45 +366,6 @@ void BalancerAudioProcessorEditor::paint(juce::Graphics& g)
 		g.setColour(BalancerTheme::textPrimary);
 		g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
 		g.drawText("REFERENCE PROFILE", profileBoxRect.getX(), profileBoxRect.getY() + 7, profileBoxRect.getWidth(), 16, juce::Justification::centred);
-	}
-
-	// --- LEARN BUTTON TEXT & VÅGFORM ---
-	{
-		auto lb = learnButton.getBounds();
-		g.setColour(BalancerTheme::textPrimary);
-		g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
-
-		juce::String mainTxt = "LEARN";
-		juce::String subTxt = "CLICK TO ANALYZE (5s)";
-
-		if (learnState == LearnState::Listening)
-		{
-			int secsLeft = juce::jmax(1, 5 - (int)(learnProgress * 5.0f));
-			mainTxt = "LISTENING...";
-			subTxt = "ANALYZING SPECTRUM (" + juce::String(secsLeft) + "s)";
-		}
-		else if (learnState == LearnState::Learned)
-		{
-			mainTxt = "PROFILE MATCHED";
-			subTxt = "CLICK TO RE-ANALYZE";
-		}
-
-		g.drawText(mainTxt, lb.getX(), lb.getY() + 5, lb.getWidth() - 24, 18, juce::Justification::centred);
-		g.setColour(learnState == LearnState::Learned ? BalancerTheme::cyanActive : BalancerTheme::textSecondary);
-		g.setFont(juce::FontOptions(9.5f, juce::Font::plain));
-		g.drawText(subTxt, lb.getX(), lb.getY() + 22, lb.getWidth() - 24, 14, juce::Justification::centred);
-
-		// Liten vågformsikon till höger i Learn-knappen
-		float wx = (float)lb.getRight() - 28.0f;
-		float wy = (float)lb.getCentreY();
-		g.setColour(BalancerTheme::cyanActive);
-		for (int i = -3; i <= 3; ++i)
-		{
-			float amp = (learnState == LearnState::Listening)
-				? (4.0f + 6.0f * std::abs(std::sin(animPhase * 2.0f + (float)i)))
-				: (10.0f - std::abs((float)i) * 2.2f);
-			g.drawLine(wx + (float)i * 3.5f, wy - amp * 0.5f, wx + (float)i * 3.5f, wy + amp * 0.5f, 1.5f);
-		}
 	}
 
 	// --- SEKTION 2: MATCH & STEREO MATCH TEXTER ---
@@ -508,13 +459,65 @@ void BalancerAudioProcessorEditor::paint(juce::Graphics& g)
 	g.drawText("RABB PRODUCTIONS  //  BALANCER  //  v1.0.0", footerArea, juce::Justification::centred);
 }
 
+void BalancerAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
+{
+	// 1. Power-ikon ovanpå powerButton
+	{
+		auto pb = powerButton.getBounds().toFloat().reduced(7.5f);
+		g.setColour(isBypassed ? BalancerTheme::textMuted : BalancerTheme::cyanActive);
+		juce::Path pArc;
+		pArc.addCentredArc(pb.getCentreX(), pb.getCentreY(), 5.5f, 5.5f, 0.0f,
+			0.55f, juce::MathConstants<float>::twoPi - 0.55f, true);
+		g.strokePath(pArc, juce::PathStrokeType(1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+		g.drawLine(pb.getCentreX(), pb.getCentreY() - 7.0f, pb.getCentreX(), pb.getCentreY() - 1.5f, 1.8f);
+	}
+
+	// 2. LEARN-knappens text & vågformsikon ovanpå learnButton
+	{
+		auto lb = learnButton.getBounds();
+		g.setColour(BalancerTheme::textPrimary);
+		g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
+
+		juce::String mainTxt = "LEARN";
+		juce::String subTxt = "CLICK TO ANALYZE (5s)";
+
+		if (learnState == LearnState::Listening)
+		{
+			int secsLeft = juce::jmax(1, 5 - (int)(learnProgress * 5.0f));
+			mainTxt = "LISTENING...";
+			subTxt = "ANALYZING SPECTRUM (" + juce::String(secsLeft) + "s)";
+		}
+		else if (learnState == LearnState::Learned)
+		{
+			mainTxt = "PROFILE MATCHED";
+			subTxt = "CLICK TO RE-ANALYZE";
+		}
+
+		g.drawText(mainTxt, lb.getX(), lb.getY() + 5, lb.getWidth() - 28, 18, juce::Justification::centred);
+		g.setColour(learnState == LearnState::Learned ? BalancerTheme::cyanActive : BalancerTheme::textSecondary);
+		g.setFont(juce::FontOptions(9.5f, juce::Font::plain));
+		g.drawText(subTxt, lb.getX(), lb.getY() + 22, lb.getWidth() - 28, 14, juce::Justification::centred);
+
+		float wx = (float)lb.getRight() - 26.0f;
+		float wy = (float)lb.getCentreY();
+		g.setColour(BalancerTheme::cyanActive);
+		for (int i = -3; i <= 3; ++i)
+		{
+			float amp = (learnState == LearnState::Listening)
+				? (4.0f + 6.0f * std::abs(std::sin(animPhase * 2.0f + (float)i)))
+				: (10.0f - std::abs((float)i) * 2.2f);
+			g.drawLine(wx + (float)i * 3.5f, wy - amp * 0.5f, wx + (float)i * 3.5f, wy + amp * 0.5f, 1.5f);
+		}
+	}
+}
+
 void BalancerAudioProcessorEditor::resized()
 {
 	auto area = getLocalBounds();
 
 	headerArea = area.removeFromTop(54);
 	profileArea = area.removeFromTop(144);
-	mainArea = area.removeFromTop(284);
+	mainArea = area.removeFromTop(308);
 	bottomArea = area.removeFromTop(132);
 	footerArea = area;
 
@@ -545,10 +548,10 @@ void BalancerAudioProcessorEditor::resized()
 	matchSlider.setBounds((getWidth() - matchSize) / 2, mainArea.getY() + 18, matchSize, matchSize);
 	matchValueLabel.setBounds((getWidth() - 60) / 2, mainArea.getY() + 2, 60, 16);
 
-	// Sekundär huvudratt: STEREO MATCH (placerad centrerat under MATCH)
+	// Sekundär huvudratt: STEREO MATCH (placerad centrerat under MATCH med mer luft)
 	int stereoSize = 66;
-	stereoMatchSlider.setBounds((getWidth() - stereoSize) / 2, matchSlider.getBottom() + 50, stereoSize, stereoSize);
-	stereoMatchValueLabel.setBounds((getWidth() - 60) / 2, stereoMatchSlider.getBottom() - 6, 60, 15);
+	stereoMatchSlider.setBounds((getWidth() - stereoSize) / 2, matchSlider.getBottom() + 58, stereoSize, stereoSize);
+	stereoMatchValueLabel.setBounds((getWidth() - 60) / 2, stereoMatchSlider.getBottom() - 4, 60, 15);
 
 	// Nedre kontroller: TILT, AUTO GAIN, OUTPUT
 	int sideKnobSize = 72;
