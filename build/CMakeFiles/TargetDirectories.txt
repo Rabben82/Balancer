@@ -1,0 +1,13 @@
+C:/Users/chris/source/repos/Balancer/build/CMakeFiles/Balancer.dir
+C:/Users/chris/source/repos/Balancer/build/CMakeFiles/Balancer_All.dir
+C:/Users/chris/source/repos/Balancer/build/CMakeFiles/Balancer_VST3.dir
+C:/Users/chris/source/repos/Balancer/build/CMakeFiles/Balancer_vst3_helper.dir
+C:/Users/chris/source/repos/Balancer/build/CMakeFiles/Balancer_rc_lib.dir
+C:/Users/chris/source/repos/Balancer/build/CMakeFiles/INSTALL.dir
+C:/Users/chris/source/repos/Balancer/build/CMakeFiles/ALL_BUILD.dir
+C:/Users/chris/source/repos/Balancer/build/CMakeFiles/ZERO_CHECK.dir
+C:/Users/chris/source/repos/Balancer/build/JUCE/CMakeFiles/INSTALL.dir
+C:/Users/chris/source/repos/Balancer/build/JUCE/CMakeFiles/ALL_BUILD.dir
+C:/Users/chris/source/repos/Balancer/build/JUCE/modules/CMakeFiles/INSTALL.dir
+C:/Users/chris/source/repos/Balancer/build/JUCE/extras/Build/CMakeFiles/INSTALL.dir
+C:/Users/chris/source/repos/Balancer/build/JUCE/extras/Build/juceaide/CMakeFiles/INSTALL.dir

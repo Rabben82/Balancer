@@ -1,0 +1,13 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<Project ToolsVersion="18.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup>
+    <CustomBuild Include="C:\Users\chris\source\repos\Balancer\build\CMakeFiles\721c9d1928728b901110925be829bdc2\INSTALL_force.rule">
+      <Filter>CMake Rules</Filter>
+    </CustomBuild>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="CMake Rules">
+      <UniqueIdentifier>{23D2D0E6-0CCA-32EB-9D97-ADF10D670ABF}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+</Project>
