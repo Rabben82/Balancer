@@ -1,0 +1,85 @@
+#pragma once
+
+#include <JuceHeader.h>
+#include "GainProcessor.h"
+#include "AudioAnalyzer.h"
+#include "ProfileManager.h"
+#include "MatchProcessor.h"
+
+struct BalancerProcessParams
+{
+	float matchAmount = 75.0f;
+	float stereoMatch = 50.0f;
+	float tiltDb = 0.0f;
+	bool  autoGain = true;
+	float outputDb = 0.0f;
+	bool  bypassed = false;
+	bool  isMasterMode = false;
+	int   profileIndex = 0;
+};
+
+class BalancerEngine
+{
+public:
+	BalancerEngine() = default;
+
+	void prepare(double sampleRate, int samplesPerBlock, int numChannels)
+	{
+		gainProcessor.prepare(sampleRate, samplesPerBlock, numChannels);
+		audioAnalyzer.prepare(sampleRate, samplesPerBlock, numChannels);
+		matchProcessor.prepare(sampleRate, samplesPerBlock, numChannels);
+	}
+
+	void reset()
+	{
+		gainProcessor.reset();
+		audioAnalyzer.reset();
+		matchProcessor.reset();
+	}
+
+	void process(juce::AudioBuffer<float>& buffer, const BalancerProcessParams& params)
+	{
+		// 1. Spara torr insignal (för klickfri bypass & Auto Gain-referens)
+		gainProcessor.captureInput(buffer);
+
+		// 2. Mata torrt ljud till AudioAnalyzer under 5-sekunders Learn
+		if (!params.bypassed)
+			audioAnalyzer.process(buffer);
+
+		// 3. Applicera Match EQ (Mid/Side) och Tilt-filter
+		if (!params.bypassed)
+		{
+			const auto& targetProfile = profileManager.getProfile(params.isMasterMode, params.profileIndex);
+			matchProcessor.process(
+				buffer,
+				audioAnalyzer.getLearnedProfile(),
+				targetProfile,
+				params.matchAmount,
+				params.stereoMatch,
+				params.tiltDb);
+		}
+
+		// 4. Applicera Auto Gain, Output Gain och klickfri Bypass
+		gainProcessor.process(buffer, params.outputDb, params.autoGain, params.bypassed);
+	}
+
+	// Learn-styrning & status
+	void startLearn() noexcept { audioAnalyzer.startLearn(); }
+	void stopLearn() noexcept { audioAnalyzer.stopLearn(); }
+	bool isLearning() const noexcept { return audioAnalyzer.isLearning(); }
+	bool hasLearnedProfile() const noexcept { return audioAnalyzer.hasLearnedProfile(); }
+	float getLearnProgress() const noexcept { return audioAnalyzer.getLearnProgress(); }
+
+	const AudioAnalyzer& getAnalyzer() const noexcept { return audioAnalyzer; }
+
+	// Mätare & Auto Gain-status till UI
+	float getOutputLevelL() const noexcept { return gainProcessor.getOutputLevelL(); }
+	float getOutputLevelR() const noexcept { return gainProcessor.getOutputLevelR(); }
+	float getAutoGainCompDb() const noexcept { return gainProcessor.getAutoGainCompDb(); }
+
+private:
+	GainProcessor  gainProcessor;
+	AudioAnalyzer  audioAnalyzer;
+	ProfileManager profileManager;
+	MatchProcessor matchProcessor;
+};

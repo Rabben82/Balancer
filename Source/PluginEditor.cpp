@@ -8,6 +8,10 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 
 	auto& apvts = audioProcessor.getParameters();
 
+	// Läs in sparat Track/Master-läge och vald profil från APVTS state
+	isMasterMode = (bool)apvts.state.getProperty(BalancerAudioProcessor::masterModeProp, false);
+	const int savedProfileIndex = (int)apvts.state.getProperty(BalancerAudioProcessor::profileIndexProp, 0);
+
 	// Spara initialt A/B-state
 	storedStateA = apvts.copyState();
 	storedStateB = apvts.copyState();
@@ -17,12 +21,14 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	masterModeButton.setClickingTogglesState(false);
 	trackModeButton.getProperties().set("pill", true);
 	masterModeButton.getProperties().set("pill", true);
-	trackModeButton.setToggleState(true, juce::dontSendNotification);
-	masterModeButton.setToggleState(false, juce::dontSendNotification);
+	trackModeButton.setToggleState(!isMasterMode, juce::dontSendNotification);
+	masterModeButton.setToggleState(isMasterMode, juce::dontSendNotification);
 
 	trackModeButton.onClick = [this]
 		{
 			isMasterMode = false;
+			audioProcessor.getParameters().state.setProperty(BalancerAudioProcessor::masterModeProp, false, nullptr);
+			audioProcessor.getParameters().state.setProperty(BalancerAudioProcessor::profileIndexProp, 0, nullptr);
 			trackModeButton.setToggleState(true, juce::dontSendNotification);
 			masterModeButton.setToggleState(false, juce::dontSendNotification);
 			updateProfileList();
@@ -32,6 +38,8 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	masterModeButton.onClick = [this]
 		{
 			isMasterMode = true;
+			audioProcessor.getParameters().state.setProperty(BalancerAudioProcessor::masterModeProp, true, nullptr);
+			audioProcessor.getParameters().state.setProperty(BalancerAudioProcessor::profileIndexProp, 0, nullptr);
 			trackModeButton.setToggleState(false, juce::dontSendNotification);
 			masterModeButton.setToggleState(true, juce::dontSendNotification);
 			updateProfileList();
@@ -42,16 +50,31 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	addAndMakeVisible(masterModeButton);
 
 	// --- HEADER: POWER & A/B ---
-	powerButton.setToggleState(true, juce::dontSendNotification);
+	powerButton.setClickingTogglesState(true);
+	bypassAttachment = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment>(
+		apvts, BalancerAudioProcessor::bypassId, powerButton);
 	powerButton.onClick = [this] { handleBypassClicked(); };
 	addAndMakeVisible(powerButton);
+	handleBypassClicked(); // Synka initialt UI-tillstånd mot APVTS
 
 	abButton.setToggleState(true, juce::dontSendNotification);
+	abButton.setButtonText("A / b");
 	abButton.onClick = [this] { handleABClicked(); };
 	addAndMakeVisible(abButton);
 
 	// --- REFERENCE PROFILE ---
 	updateProfileList();
+	if (savedProfileIndex >= 0 && savedProfileIndex < profileComboBox.getNumItems())
+		profileComboBox.setSelectedItemIndex(savedProfileIndex, juce::dontSendNotification);
+
+	profileComboBox.onChange = [this]
+		{
+			audioProcessor.getParameters().state.setProperty(
+				BalancerAudioProcessor::profileIndexProp,
+				profileComboBox.getSelectedItemIndex(),
+				nullptr);
+		};
+
 	addAndMakeVisible(profileComboBox);
 
 	prevProfileButton.onClick = [this]
@@ -188,18 +211,22 @@ void BalancerAudioProcessorEditor::updateProfileList()
 
 void BalancerAudioProcessorEditor::handleLearnClicked()
 {
-	if (learnState == LearnState::Listening)
+	auto& engine = audioProcessor.getEngine();
+
+	if (engine.isLearning())
 	{
+		engine.stopLearn();
 		learnState = LearnState::Idle;
 		learnProgress = 0.0f;
 	}
 	else
 	{
+		engine.startLearn();
 		learnState = LearnState::Listening;
 		learnProgress = 0.0f;
 	}
 
-	learnButton.getProperties().set("isLearning", learnState == LearnState::Listening);
+	learnButton.getProperties().set("isLearning", engine.isLearning());
 	repaint();
 }
 
@@ -220,18 +247,19 @@ void BalancerAudioProcessorEditor::handleABClicked()
 		isStateA = true;
 	}
 
-	// Uppdatera etiketter efter byte
+	abButton.setButtonText(isStateA ? "A / b" : "a / B");
+
+	// Uppdatera etiketter och bypass-status efter byte
 	matchSlider.onValueChange();
 	stereoMatchSlider.onValueChange();
 	tiltSlider.onValueChange();
 	outputSlider.onValueChange();
-	repaint();
+	handleBypassClicked();
 }
 
 void BalancerAudioProcessorEditor::handleBypassClicked()
 {
-	isBypassed = !isBypassed;
-	powerButton.setToggleState(!isBypassed, juce::dontSendNotification);
+	isBypassed = powerButton.getToggleState();
 
 	bool active = !isBypassed;
 	matchSlider.setEnabled(active);
@@ -251,35 +279,52 @@ void BalancerAudioProcessorEditor::timerCallback()
 {
 	animPhase += 0.14f;
 
-	// Hantera 5-sekunders Learn-nedräkning (30 Hz -> ~150 frames)
-	if (learnState == LearnState::Listening)
+	// Synka UI om bypass ändrats via DAW-automation eller preset-laddning
+	if (isBypassed != powerButton.getToggleState())
+		handleBypassClicked();
+
+	const auto& engine = audioProcessor.getEngine();
+
+	// Synka Learn-status och progress direkt från AudioAnalyzer i BalancerEngine
+	if (engine.isLearning())
 	{
-		learnProgress += 1.0f / 150.0f;
-		if (learnProgress >= 1.0f)
+		learnState = LearnState::Listening;
+		learnProgress = engine.getLearnProgress();
+		learnButton.getProperties().set("isLearning", true);
+		repaint(learnButton.getBounds());
+	}
+	else if (engine.hasLearnedProfile())
+	{
+		if (learnState != LearnState::Learned)
 		{
-			learnProgress = 1.0f;
 			learnState = LearnState::Learned;
+			learnProgress = 1.0f;
 			learnButton.getProperties().set("isLearning", false);
+			repaint(learnButton.getBounds());
 		}
-		repaint();
+	}
+	else if (learnState != LearnState::Idle)
+	{
+		learnState = LearnState::Idle;
+		learnProgress = 0.0f;
+		learnButton.getProperties().set("isLearning", false);
+		repaint(learnButton.getBounds());
 	}
 
-	// Simulerad mjuk mätarrörelse (visuell placeholder tills DSP-mätare kopplas in)
-	if (!isBypassed)
+	// Läs riktiga realtidsnivåer och Auto Gain-kompensation från BalancerEngine
+	meterLevelL = engine.getOutputLevelL();
+	meterLevelR = engine.getOutputLevelR();
+
+	if (autoGainButton.getToggleState() && !isBypassed)
 	{
-		float outGainNorm = juce::jmap((float)outputSlider.getValue(), -12.0f, 12.0f, 0.25f, 0.92f);
-		float targetL = outGainNorm * (0.68f + 0.14f * std::sin(animPhase * 1.3f));
-		float targetR = outGainNorm * (0.65f + 0.15f * std::cos(animPhase * 1.1f));
-		meterLevelL = meterLevelL * 0.75f + targetL * 0.25f;
-		meterLevelR = meterLevelR * 0.75f + targetR * 0.25f;
+		const float compDb = engine.getAutoGainCompDb();
+		const juce::String prefix = compDb > 0.05f ? "+" : "";
+		autoGainStatusLabel.setText(prefix + juce::String(compDb, 1) + " dB COMP", juce::dontSendNotification);
 	}
 	else
 	{
-		meterLevelL *= 0.8f;
-		meterLevelR *= 0.8f;
+		autoGainStatusLabel.setText(isBypassed ? "BYPASSED" : "OFF", juce::dontSendNotification);
 	}
-
-	autoGainStatusLabel.setText(autoGainButton.getToggleState() ? "RMS MATCHED" : "BYPASSED", juce::dontSendNotification);
 
 	repaint(meterLeftRect);
 	repaint(meterRightRect);
@@ -344,11 +389,6 @@ void BalancerAudioProcessorEditor::paint(juce::Graphics& g)
 		g.fillRoundedRectangle(pillTrack, pillTrack.getHeight() * 0.5f);
 		g.setColour(BalancerTheme::dividerLight);
 		g.drawRoundedRectangle(pillTrack, pillTrack.getHeight() * 0.5f, 1.0f);
-	}
-
-	// A/B-markering
-	{
-		abButton.setButtonText(isStateA ? "A / b" : "a / B");
 	}
 
 	// --- SEKTION 1: REFERENCE PROFILE PANEL ---

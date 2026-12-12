@@ -53,14 +53,15 @@ private:
 	juce::Label outputValueLabel;
 	juce::Label autoGainStatusLabel;
 
-	// APVTS Attachments (kopplade till befintliga parametrar i PluginProcessor)
+	// APVTS Attachments
 	std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> matchAttachment;
 	std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> stereoMatchAttachment;
 	std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> tiltAttachment;
 	std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> autoGainAttachment;
 	std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> outputAttachment;
+	std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bypassAttachment;
 
-	// UI-tillstånd (visuella / arbetsflödes-states tills DSP-motorn kopplas in)
+	// UI-tillstånd
 	bool isMasterMode = false;
 	bool isBypassed = false;
 	bool isStateA = true;
@@ -72,11 +73,9 @@ private:
 	float learnProgress = 0.0f;
 	float animPhase = 0.0f;
 
-	// Simulerade mätarvärden för visuell feedback
 	float meterLevelL = 0.0f;
 	float meterLevelR = 0.0f;
 
-	// Layout-områden för målning av paneler och mätare
 	juce::Rectangle<int> headerArea;
 	juce::Rectangle<int> profileArea;
 	juce::Rectangle<int> profileBoxRect;

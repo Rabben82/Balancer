@@ -1,7 +1,7 @@
-
 #pragma once
 
 #include <JuceHeader.h>
+#include "DSP/BalancerEngine.h"
 
 class BalancerAudioProcessor : public juce::AudioProcessor
 {
@@ -38,11 +38,9 @@ public:
 	void getStateInformation(juce::MemoryBlock& destData) override;
 	void setStateInformation(const void* data, int sizeInBytes) override;
 
-	// Gör parametrarna tillgängliga för pluginens gränssnitt.
-	juce::AudioProcessorValueTreeState& getParameters() noexcept
-	{
-		return parameters;
-	}
+	juce::AudioProcessorValueTreeState& getParameters() noexcept { return parameters; }
+	BalancerEngine& getEngine() noexcept { return engine; }
+	const BalancerEngine& getEngine() const noexcept { return engine; }
 
 	// Parameter-ID:n
 	static constexpr const char* matchAmountId = "matchAmount";
@@ -50,12 +48,17 @@ public:
 	static constexpr const char* tiltId = "tilt";
 	static constexpr const char* autoGainId = "autoGain";
 	static constexpr const char* outputId = "output";
+	static constexpr const char* bypassId = "bypass";
+
+	// State-properties för UI-val som ska följa med i projektfilen
+	static constexpr const char* masterModeProp = "isMasterMode";
+	static constexpr const char* profileIndexProp = "selectedProfileIndex";
 
 private:
-	static juce::AudioProcessorValueTreeState::ParameterLayout
-		createParameterLayout();
+	static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
 	juce::AudioProcessorValueTreeState parameters;
+	BalancerEngine engine;
 
 	JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(BalancerAudioProcessor)
 };

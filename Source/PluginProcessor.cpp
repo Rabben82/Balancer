@@ -1,4 +1,3 @@
-
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
@@ -7,7 +6,10 @@ BalancerAudioProcessor::BalancerAudioProcessor()
 		.withInput("Input", juce::AudioChannelSet::stereo(), true)
 		.withOutput("Output", juce::AudioChannelSet::stereo(), true)),
 	parameters(*this, nullptr, "BALANCER_STATE", createParameterLayout())
-{}
+{
+	parameters.state.setProperty(masterModeProp, false, nullptr);
+	parameters.state.setProperty(profileIndexProp, 0, nullptr);
+}
 
 juce::AudioProcessorValueTreeState::ParameterLayout
 BalancerAudioProcessor::createParameterLayout()
@@ -50,14 +52,25 @@ BalancerAudioProcessor::createParameterLayout()
 		0.0f,
 		juce::AudioParameterFloatAttributes().withLabel("dB")));
 
+	// Bypass: klickfri förbikoppling av DSP-motorn.
+	layout.add(std::make_unique<juce::AudioParameterBool>(
+		juce::ParameterID{ bypassId, 1 },
+		"Bypass",
+		false));
+
 	return layout;
 }
 
-void BalancerAudioProcessor::prepareToPlay(double, int)
-{}
+void BalancerAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
+{
+	const int numChannels = juce::jmax(getTotalNumInputChannels(), getTotalNumOutputChannels());
+	engine.prepare(sampleRate, samplesPerBlock, juce::jmax(1, numChannels));
+}
 
 void BalancerAudioProcessor::releaseResources()
-{}
+{
+	engine.reset();
+}
 
 bool BalancerAudioProcessor::isBusesLayoutSupported(
 	const BusesLayout& layouts) const
@@ -76,7 +89,23 @@ void BalancerAudioProcessor::processBlock(
 {
 	juce::ScopedNoDenormals noDenormals;
 
-	// Ljudet passerar oförändrat tills DSP-motorn implementeras.
+	const auto totalNumInputChannels = getTotalNumInputChannels();
+	const auto totalNumOutputChannels = getTotalNumOutputChannels();
+
+	for (auto i = totalNumInputChannels; i < totalNumOutputChannels; ++i)
+		buffer.clear(i, 0, buffer.getNumSamples());
+
+	BalancerProcessParams params;
+	params.matchAmount = parameters.getRawParameterValue(matchAmountId)->load();
+	params.stereoMatch = parameters.getRawParameterValue(stereoMatchId)->load();
+	params.tiltDb = parameters.getRawParameterValue(tiltId)->load();
+	params.autoGain = parameters.getRawParameterValue(autoGainId)->load() >= 0.5f;
+	params.outputDb = parameters.getRawParameterValue(outputId)->load();
+	params.bypassed = parameters.getRawParameterValue(bypassId)->load() >= 0.5f;
+	params.isMasterMode = static_cast<bool>(parameters.state.getProperty(masterModeProp, false));
+	params.profileIndex = static_cast<int>(parameters.state.getProperty(profileIndexProp, 0));
+
+	engine.process(buffer, params);
 }
 
 juce::AudioProcessorEditor* BalancerAudioProcessor::createEditor()
