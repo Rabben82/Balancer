@@ -28,6 +28,21 @@ private:
             return output;
         }
 
+        float getMagnitudeDb(float omega) const noexcept
+        {
+            const float cosine = std::cos(omega);
+            const float sine = std::sin(omega);
+            const float cosine2 = std::cos(2.0f * omega);
+            const float sine2 = std::sin(2.0f * omega);
+            const float nr = b0 + b1 * cosine + b2 * cosine2;
+            const float ni = -b1 * sine - b2 * sine2;
+            const float dr = 1.0f + a1 * cosine + a2 * cosine2;
+            const float di = -a1 * sine - a2 * sine2;
+            const float np = nr * nr + ni * ni;
+            const float dp = dr * dr + di * di;
+            return 10.0f * std::log10(juce::jmax(1.0e-20f, np / juce::jmax(1.0e-20f, dp)));
+        }
+
         void setPeak(float cosine, float sine, float q, float gainDb) noexcept
         {
             const double a = std::pow(10.0, static_cast<double>(gainDb) / 40.0);
@@ -139,6 +154,23 @@ public:
         makeOmega(280.0, sideLowCosOmega, sideLowSinOmega);
         makeOmega(5200.0, sideHighCosOmega, sideHighSinOmega);
 
+        // Precompute the actual +1 dB shelf response at every analysis-band center.
+        // The fit below therefore accounts for the overlap between the two shelves.
+        Biquad unitLowShelf;
+        Biquad unitHighShelf;
+        unitLowShelf.setLowShelf(sideLowCosOmega, sideLowSinOmega, 0.707f, 1.0f);
+        unitHighShelf.setHighShelf(sideHighCosOmega, sideHighSinOmega, 0.707f, 1.0f);
+        for (int b = 0; b < numBands; ++b)
+        {
+            const auto idx = static_cast<size_t>(b);
+            const double safeFrequency = juce::jlimit(
+                10.0, sampleRate * 0.45, static_cast<double>(centerFreqs[idx]));
+            const double omega = 2.0 * juce::MathConstants<double>::pi *
+                safeFrequency / sampleRate;
+            lowShelfBasisDb[idx] = unitLowShelf.getMagnitudeDb(static_cast<float>(omega));
+            highShelfBasisDb[idx] = unitHighShelf.getMagnitudeDb(static_cast<float>(omega));
+        }
+
         // Analysis-only band-pass filters around 110 Hz and 8 kHz.
         float lowMonitorCos = 0.0f, lowMonitorSin = 0.0f;
         float highMonitorCos = 0.0f, highMonitorSin = 0.0f;
@@ -205,10 +237,13 @@ public:
         const float matchScale = juce::jlimit(0.0f, 1.0f, matchAmountPct * 0.01f);
         const float stereoScale = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
 
-        double lowWidthDifferenceSum = 0.0;
-        double highWidthDifferenceSum = 0.0;
-        int lowWidthBandCount = 0;
-        int highWidthBandCount = 0;
+        // Least-squares fit of the complete learned width-difference curve
+        // to the actual low/high shelf response curves.
+        double sumLowLow = 0.0;
+        double sumLowHigh = 0.0;
+        double sumHighHigh = 0.0;
+        double sumLowTarget = 0.0;
+        double sumHighTarget = 0.0;
 
         for (int b = 0; b < numBands; ++b)
         {
@@ -242,39 +277,36 @@ public:
 
                 if (includeWidthCorrection)
                 {
-                    // Align measurement regions with the actual shelf transitions:
-                    // low bands through 258 Hz and high bands from about 5 kHz.
-                    if (b <= 11)
-                    {
-                        lowWidthDifferenceSum += widthDifferenceDb;
-                        ++lowWidthBandCount;
-                    }
-
-                    if (b >= 25)
-                    {
-                        highWidthDifferenceSum += widthDifferenceDb;
-                        ++highWidthBandCount;
-                    }
+                    // Fit this band to both shelf response curves. This avoids
+                    // treating the two overlapping shelves as independent bands.
+                    const double lowBasis = lowShelfBasisDb[idx];
+                    const double highBasis = highShelfBasisDb[idx];
+                    sumLowLow += lowBasis * lowBasis;
+                    sumLowHigh += lowBasis * highBasis;
+                    sumHighHigh += highBasis * highBasis;
+                    sumLowTarget += lowBasis * widthDifferenceDb;
+                    sumHighTarget += highBasis * widthDifferenceDb;
                 }
             }
 
             targetMidGainDb[idx] = targetMid;
         }
 
-        const float lowWidthDifferenceDb = lowWidthBandCount > 0
-            ? static_cast<float>(lowWidthDifferenceSum / lowWidthBandCount) : 0.0f;
-        const float highWidthDifferenceDb = highWidthBandCount > 0
-            ? static_cast<float>(highWidthDifferenceSum / highWidthBandCount) : 0.0f;
+        // Solve the 2x2 least-squares system:
+        // lowGain * lowShelfResponse + highGain * highShelfResponse ~= learned width delta.
+        const double determinant = sumLowLow * sumHighHigh - sumLowHigh * sumLowHigh;
+        double fittedLowGainDb = 0.0;
+        double fittedHighGainDb = 0.0;
 
-        // Learn now determines the low/high Side contour. Stereo Match scales
-        // these corrections independently of Match Amount.
-        // Translate the learned width difference into a useful shelf correction.
-        // The separate limits prevent extreme Side boosts/cuts.
-        constexpr float widthCorrectionScale = 1.35f;
-        targetSideLowGainDb = juce::jlimit(-18.0f, 12.0f,
-            lowWidthDifferenceDb * widthCorrectionScale) * stereoScale;
-        targetSideHighGainDb = juce::jlimit(-12.0f, 12.0f,
-            highWidthDifferenceDb * widthCorrectionScale) * stereoScale;
+        if (determinant > 1.0e-9)
+        {
+            fittedLowGainDb = (sumLowTarget * sumHighHigh - sumHighTarget * sumLowHigh) / determinant;
+            fittedHighGainDb = (sumHighTarget * sumLowLow - sumLowTarget * sumLowHigh) / determinant;
+        }
+
+        // Stereo Match controls the fitted correction independently of Match Amount.
+        targetSideLowGainDb = juce::jlimit(-18.0, 12.0, fittedLowGainDb) * stereoScale;
+        targetSideHighGainDb = juce::jlimit(-12.0, 12.0, fittedHighGainDb) * stereoScale;
 
         // Atomic diagnostic snapshot for safe UI reads from the audio thread.
         diagnosticLowCorrectionDb.store(targetSideLowGainDb, std::memory_order_relaxed);
@@ -447,6 +479,8 @@ private:
     std::array<float, numBands> centerFreqs{};
     std::array<float, numBands> bandCosOmega{};
     std::array<float, numBands> bandSinOmega{};
+    std::array<float, numBands> lowShelfBasisDb{};
+    std::array<float, numBands> highShelfBasisDb{};
     float sideLowCosOmega = 0.0f, sideLowSinOmega = 0.0f;
     float sideHighCosOmega = 0.0f, sideHighSinOmega = 0.0f;
     float tiltLowCosOmega = 0.0f, tiltLowSinOmega = 0.0f;
