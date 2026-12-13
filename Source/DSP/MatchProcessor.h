@@ -9,319 +9,356 @@
 class MatchProcessor
 {
 private:
-	// Fast, allocation-free biquad. Coefficients are calculated directly into
-	// fixed storage; processSample() never creates or replaces heap objects.
-	class Biquad
-	{
-	public:
-		void reset() noexcept
-		{
-			z1 = 0.0f;
-			z2 = 0.0f;
-		}
+    // Allocation-free biquad. Coefficients and filter state live in fixed storage.
+    class Biquad
+    {
+    public:
+        void reset() noexcept
+        {
+            z1 = 0.0f;
+            z2 = 0.0f;
+        }
 
-		float processSample(float input) noexcept
-		{
-			const float output = b0 * input + z1;
-			z1 = b1 * input - a1 * output + z2;
-			z2 = b2 * input - a2 * output;
-			return output;
-		}
+        float processSample(float input) noexcept
+        {
+            const float output = b0 * input + z1;
+            z1 = b1 * input - a1 * output + z2;
+            z2 = b2 * input - a2 * output;
+            return output;
+        }
 
-		void setPeak(float cosine, float sine, float q, float gainDb) noexcept
-		{
-			const double a = std::pow(10.0, static_cast<double>(gainDb) / 40.0);
-			const double alpha = static_cast<double>(sine) / (2.0 * static_cast<double>(q));
+        void setPeak(float cosine, float sine, float q, float gainDb) noexcept
+        {
+            const double a = std::pow(10.0, static_cast<double>(gainDb) / 40.0);
+            const double alpha = static_cast<double>(sine) / (2.0 * static_cast<double>(q));
 
-			setNormalized(
-				1.0 + alpha * a,
-				-2.0 * cosine,
-				1.0 - alpha * a,
-				1.0 + alpha / a,
-				-2.0 * cosine,
-				1.0 - alpha / a);
-		}
+            setNormalized(1.0 + alpha * a, -2.0 * cosine, 1.0 - alpha * a,
+                          1.0 + alpha / a, -2.0 * cosine, 1.0 - alpha / a);
+        }
 
-		void setLowShelf(float cosine, float sine, float slope, float gainDb) noexcept
-		{
-			const double a = std::pow(10.0, static_cast<double>(gainDb) / 40.0);
-			const double alpha = 0.5 * sine * std::sqrt(
-				(a + 1.0 / a) * (1.0 / static_cast<double>(slope) - 1.0) + 2.0);
-			const double beta = 2.0 * std::sqrt(a) * alpha;
+        void setLowShelf(float cosine, float sine, float slope, float gainDb) noexcept
+        {
+            const double a = std::pow(10.0, static_cast<double>(gainDb) / 40.0);
+            const double alpha = 0.5 * sine * std::sqrt(
+                (a + 1.0 / a) * (1.0 / static_cast<double>(slope) - 1.0) + 2.0);
+            const double beta = 2.0 * std::sqrt(a) * alpha;
 
-			setNormalized(
-				a * ((a + 1.0) - (a - 1.0) * cosine + beta),
-				2.0 * a * ((a - 1.0) - (a + 1.0) * cosine),
-				a * ((a + 1.0) - (a - 1.0) * cosine - beta),
-				(a + 1.0) + (a - 1.0) * cosine + beta,
-				-2.0 * ((a - 1.0) + (a + 1.0) * cosine),
-				(a + 1.0) + (a - 1.0) * cosine - beta);
-		}
+            setNormalized(
+                a * ((a + 1.0) - (a - 1.0) * cosine + beta),
+                2.0 * a * ((a - 1.0) - (a + 1.0) * cosine),
+                a * ((a + 1.0) - (a - 1.0) * cosine - beta),
+                (a + 1.0) + (a - 1.0) * cosine + beta,
+                -2.0 * ((a - 1.0) + (a + 1.0) * cosine),
+                (a + 1.0) + (a - 1.0) * cosine - beta);
+        }
 
-		void setHighShelf(float cosine, float sine, float slope, float gainDb) noexcept
-		{
-			const double a = std::pow(10.0, static_cast<double>(gainDb) / 40.0);
-			const double alpha = 0.5 * sine * std::sqrt(
-				(a + 1.0 / a) * (1.0 / static_cast<double>(slope) - 1.0) + 2.0);
-			const double beta = 2.0 * std::sqrt(a) * alpha;
+        void setHighShelf(float cosine, float sine, float slope, float gainDb) noexcept
+        {
+            const double a = std::pow(10.0, static_cast<double>(gainDb) / 40.0);
+            const double alpha = 0.5 * sine * std::sqrt(
+                (a + 1.0 / a) * (1.0 / static_cast<double>(slope) - 1.0) + 2.0);
+            const double beta = 2.0 * std::sqrt(a) * alpha;
 
-			setNormalized(
-				a * ((a + 1.0) + (a - 1.0) * cosine + beta),
-				-2.0 * a * ((a - 1.0) + (a + 1.0) * cosine),
-				a * ((a + 1.0) + (a - 1.0) * cosine - beta),
-				(a + 1.0) - (a - 1.0) * cosine + beta,
-				2.0 * ((a - 1.0) - (a + 1.0) * cosine),
-				(a + 1.0) - (a - 1.0) * cosine - beta);
-		}
+            setNormalized(
+                a * ((a + 1.0) + (a - 1.0) * cosine + beta),
+                -2.0 * a * ((a - 1.0) + (a + 1.0) * cosine),
+                a * ((a + 1.0) + (a - 1.0) * cosine - beta),
+                (a + 1.0) - (a - 1.0) * cosine + beta,
+                2.0 * ((a - 1.0) - (a + 1.0) * cosine),
+                (a + 1.0) - (a - 1.0) * cosine - beta);
+        }
 
-	private:
-		void setNormalized(double newB0, double newB1, double newB2,
-			double newA0, double newA1, double newA2) noexcept
-		{
-			if (std::abs(newA0) < 1.0e-12)
-				return;
+    private:
+        void setNormalized(double newB0, double newB1, double newB2,
+                           double newA0, double newA1, double newA2) noexcept
+        {
+            if (std::abs(newA0) < 1.0e-12)
+                return;
 
-			const double inverseA0 = 1.0 / newA0;
-			b0 = static_cast<float>(newB0 * inverseA0);
-			b1 = static_cast<float>(newB1 * inverseA0);
-			b2 = static_cast<float>(newB2 * inverseA0);
-			a1 = static_cast<float>(newA1 * inverseA0);
-			a2 = static_cast<float>(newA2 * inverseA0);
-		}
+            const double inverseA0 = 1.0 / newA0;
+            b0 = static_cast<float>(newB0 * inverseA0);
+            b1 = static_cast<float>(newB1 * inverseA0);
+            b2 = static_cast<float>(newB2 * inverseA0);
+            a1 = static_cast<float>(newA1 * inverseA0);
+            a2 = static_cast<float>(newA2 * inverseA0);
+        }
 
-		float b0 = 1.0f;
-		float b1 = 0.0f;
-		float b2 = 0.0f;
-		float a1 = 0.0f;
-		float a2 = 0.0f;
-		float z1 = 0.0f;
-		float z2 = 0.0f;
-	};
+        float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f;
+        float a1 = 0.0f, a2 = 0.0f;
+        float z1 = 0.0f, z2 = 0.0f;
+    };
 
 public:
-	static constexpr int numBands = AudioAnalyzer::numBands;
+    static constexpr int numBands = AudioAnalyzer::numBands;
 
-	MatchProcessor() = default;
+    void prepare(double newSampleRate, int /*maxBlockSize*/, int /*numChannels*/)
+    {
+        sampleRate = newSampleRate > 0.0 ? newSampleRate : 44100.0;
 
-	void prepare(double newSampleRate, int /*maxBlockSize*/, int /*numChannels*/)
-	{
-		sampleRate = newSampleRate > 0.0 ? newSampleRate : 44100.0;
+        for (int b = 0; b < numBands; ++b)
+        {
+            const auto idx = static_cast<size_t>(b);
+            centerFreqs[idx] = AudioAnalyzer::getBandCenterFrequency(b);
+            const float safeFreq = juce::jlimit(10.0f, static_cast<float>(sampleRate * 0.45),
+                                                centerFreqs[idx]);
+            const double omega = 2.0 * juce::MathConstants<double>::pi * safeFreq / sampleRate;
+            bandCosOmega[idx] = static_cast<float>(std::cos(omega));
+            bandSinOmega[idx] = static_cast<float>(std::sin(omega));
+            targetMidGainDb[idx] = smoothedMidGainDb[idx] = 0.0f;
+        }
 
-		for (int b = 0; b < numBands; ++b)
-		{
-			centerFreqs[static_cast<size_t>(b)] = AudioAnalyzer::getBandCenterFrequency(b);
-			const float safeFreq = juce::jlimit(10.0f, static_cast<float>(sampleRate * 0.45), centerFreqs[static_cast<size_t>(b)]);
-			const double omega = 2.0 * juce::MathConstants<double>::pi * static_cast<double>(safeFreq) / sampleRate;
-			bandCosOmega[static_cast<size_t>(b)] = static_cast<float>(std::cos(omega));
-			bandSinOmega[static_cast<size_t>(b)] = static_cast<float>(std::sin(omega));
-			smoothedMidGainDb[static_cast<size_t>(b)] = 0.0f;
-			smoothedSideGainDb[static_cast<size_t>(b)] = 0.0f;
-			targetMidGainDb[static_cast<size_t>(b)] = 0.0f;
-			targetSideGainDb[static_cast<size_t>(b)] = 0.0f;
-		}
+        const auto makeOmega = [this](double frequency, float& cosine, float& sine)
+        {
+            const double safeFrequency = juce::jlimit(10.0, sampleRate * 0.45, frequency);
+            const double omega = 2.0 * juce::MathConstants<double>::pi * safeFrequency / sampleRate;
+            cosine = static_cast<float>(std::cos(omega));
+            sine = static_cast<float>(std::sin(omega));
+        };
 
-		const double lowTiltOmega = 2.0 * juce::MathConstants<double>::pi * juce::jmin(650.0, sampleRate * 0.45) / sampleRate;
-		const double highTiltOmega = 2.0 * juce::MathConstants<double>::pi * juce::jmin(1500.0, sampleRate * 0.45) / sampleRate;
-		tiltLowCosOmega = static_cast<float>(std::cos(lowTiltOmega));
-		tiltLowSinOmega = static_cast<float>(std::sin(lowTiltOmega));
-		tiltHighCosOmega = static_cast<float>(std::cos(highTiltOmega));
-		tiltHighSinOmega = static_cast<float>(std::sin(highTiltOmega));
+        // Broad, overlapping shelves provide a stable and clearly audible
+        // low/high frequency width contour without cascading 32 narrow Side EQs.
+        makeOmega(280.0, sideLowCosOmega, sideLowSinOmega);
+        makeOmega(5200.0, sideHighCosOmega, sideHighSinOmega);
+        makeOmega(650.0, tiltLowCosOmega, tiltLowSinOmega);
+        makeOmega(1500.0, tiltHighCosOmega, tiltHighSinOmega);
 
-		smoothedTiltDb.reset(sampleRate, 0.025);
-		smoothedTiltDb.setCurrentAndTargetValue(0.0f);
+        smoothedTiltDb.reset(sampleRate, 0.025);
+        smoothedTiltDb.setCurrentAndTargetValue(0.0f);
+        coeffSmoothingAlpha = 0.18f;
+        reset();
+        updateAllFilters(true);
+    }
 
-		// Filterparametrar uppdateras i fast minne var 64:e sample.
-		coeffSmoothingAlpha = 0.18f;
+    void reset()
+    {
+        for (auto& filter : midFilters)
+            filter.reset();
 
-		reset();
-		updateAllFilters(true);
-	}
+        sideLowShelf.reset();
+        sideHighShelf.reset();
+        tiltLowMid.reset();
+        tiltHighMid.reset();
+        tiltLowSide.reset();
+        tiltHighSide.reset();
 
-	void reset()
-	{
-		for (int b = 0; b < numBands; ++b)
-		{
-			midFilters[static_cast<size_t>(b)].reset();
-			sideFilters[static_cast<size_t>(b)].reset();
-			smoothedMidGainDb[static_cast<size_t>(b)] = 0.0f;
-			smoothedSideGainDb[static_cast<size_t>(b)] = 0.0f;
-		}
-		tiltLowMid.reset();
-		tiltHighMid.reset();
-		tiltLowSide.reset();
-		tiltHighSide.reset();
-		samplesUntilUpdate = 0;
-		currentTiltDb = 0.0f;
-	}
+        smoothedMidGainDb.fill(0.0f);
+        smoothedSideLowGainDb = smoothedSideHighGainDb = 0.0f;
+        targetSideLowGainDb = targetSideHighGainDb = 0.0f;
+        samplesUntilUpdate = 0;
+        currentTiltDb = 0.0f;
+    }
 
-	void process(juce::AudioBuffer<float>& buffer,
-		const AudioAnalyzer::SpectralProfile& learnedProfile,
-		const ProfileManager::ReferenceProfile& targetProfile,
-		float matchAmountPct,
-		float stereoMatchPct,
-		float tiltDb)
-	{
-		const int numChannels = buffer.getNumChannels();
-		const int numSamples = buffer.getNumSamples();
-		if (numChannels == 0 || numSamples == 0)
-			return;
+    void process(juce::AudioBuffer<float>& buffer,
+                 const AudioAnalyzer::SpectralProfile& learnedProfile,
+                 const ProfileManager::ReferenceProfile& targetProfile,
+                 float matchAmountPct,
+                 float stereoMatchPct,
+                 float tiltDb)
+    {
+        const int numChannels = buffer.getNumChannels();
+        const int numSamples = buffer.getNumSamples();
+        if (numChannels == 0 || numSamples == 0)
+            return;
 
-		const float matchScale = juce::jlimit(0.0f, 1.0f, matchAmountPct * 0.01f);
-		// Stereo Match är en separat kontroll och ska inte påverkas av Match Amount.
-		const float stereoScale = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
+        const float matchScale = juce::jlimit(0.0f, 1.0f, matchAmountPct * 0.01f);
+        const float stereoScale = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
 
-		for (int b = 0; b < numBands; ++b)
-		{
-			const size_t idx = static_cast<size_t>(b);
-			float targetM = 0.0f;
-			float targetS = 0.0f;
+        double lowDifferenceSum = 0.0;
+        double highDifferenceSum = 0.0;
+        int lowBandCount = 0;
+        int highBandCount = 0;
 
-			if (learnedProfile.isValid)
-			{
-				if (matchScale > 0.0001f)
-				{
-					const float rawDiffM = targetProfile.targetMidDb[idx] - learnedProfile.midDb[idx];
-					targetM = juce::jlimit(-9.0f, 9.0f, rawDiffM * 0.75f) * matchScale;
-				}
+        for (int b = 0; b < numBands; ++b)
+        {
+            const auto idx = static_cast<size_t>(b);
+            float targetMid = 0.0f;
 
-				// Matcha Side/Mid-energiförhållandet per frekvensband.
-				// Profilvärdena är normaliserade mot Mid-medelvärdet, vilket
-				// bevarar skillnaden Side minus Mid.
-				const float learnedWidthDb = juce::jlimit(
-					-36.0f, 6.0f, learnedProfile.sideDb[idx] - learnedProfile.midDb[idx]);
-				const float targetWidthDb = juce::jlimit(
-					-36.0f, 6.0f, targetProfile.targetSideDb[idx] - targetProfile.targetMidDb[idx]);
-				const float widthDifferenceDb = targetWidthDb - learnedWidthDb;
+            if (learnedProfile.isValid)
+            {
+                if (matchScale > 0.0001f)
+                {
+                    const float tonalDifference =
+                        targetProfile.targetMidDb[idx] - learnedProfile.midDb[idx];
+                    targetMid = juce::jlimit(-9.0f, 9.0f, tonalDifference * 0.75f) * matchScale;
+                }
 
-				// Skydda mot stora förstärkningar i band där Learn knappt
-				// hittade någon Side-energi. En sådan signal går inte att
-				// bredda på ett tillförlitligt sätt med en enkel Side-gain.
-				constexpr float minimumLearnedSideDbForBoost = -60.0f;
-				const bool hasUsableSideForBoost =
-					learnedProfile.sideDb[idx] >= minimumLearnedSideDbForBoost;
-				const float safeWidthDifferenceDb =
-					(widthDifferenceDb > 0.0f && !hasUsableSideForBoost)
-						? 0.0f
-						: widthDifferenceDb;
+                const float learnedWidth = juce::jlimit(
+                    -60.0f, 6.0f, learnedProfile.sideDb[idx] - learnedProfile.midDb[idx]);
+                const float targetWidth = juce::jlimit(
+                    -36.0f, 6.0f, targetProfile.targetSideDb[idx] - targetProfile.targetMidDb[idx]);
+                const float widthDifference = targetWidth - learnedWidth;
 
-				// Begränsa varje bands korrigering för att undvika extrema
-				// förändringar och låt Stereo Match styra styrkan separat.
-				targetS = juce::jlimit(-6.0f, 6.0f, safeWidthDifferenceDb * 0.65f) * stereoScale;
-			}
+                // If Side is effectively absent, do not manufacture gain from numerical noise.
+                // Negative corrections remain allowed: they can always reduce existing Side.
+                constexpr float minimumRelativeSideForBoostDb = -75.0f;
+                const bool sideCanBeBoosted = learnedWidth > minimumRelativeSideForBoostDb;
 
-			targetMidGainDb[idx] = targetM;
-			targetSideGainDb[idx] = targetS;
-		}
+                if (sideCanBeBoosted)
+                {
+                    if (b <= 10)
+                    {
+                        lowDifferenceSum += widthDifference;
+                        ++lowBandCount;
+                    }
+                    if (b >= 21)
+                    {
+                        highDifferenceSum += widthDifference;
+                        ++highBandCount;
+                    }
+                }
+                else
+                {
+                    // A very narrow/mono band may still be narrowed, never boosted.
+                    if (b <= 10 && widthDifference < 0.0f)
+                    {
+                        lowDifferenceSum += widthDifference;
+                        ++lowBandCount;
+                    }
+                    if (b >= 21 && widthDifference < 0.0f)
+                    {
+                        highDifferenceSum += widthDifference;
+                        ++highBandCount;
+                    }
+                }
+            }
 
-		smoothedTiltDb.setTargetValue(juce::jlimit(-6.0f, 6.0f, tiltDb));
+            targetMidGainDb[idx] = targetMid;
+        }
 
-		float* left = buffer.getWritePointer(0);
-		float* right = numChannels > 1 ? buffer.getWritePointer(1) : nullptr;
+        const float lowAverage = lowBandCount > 0
+            ? static_cast<float>(lowDifferenceSum / lowBandCount) : 0.0f;
+        const float highAverage = highBandCount > 0
+            ? static_cast<float>(highDifferenceSum / highBandCount) : 0.0f;
 
-		for (int i = 0; i < numSamples; ++i)
-		{
-			if (--samplesUntilUpdate <= 0)
-			{
-				samplesUntilUpdate = 64;
-				updateAllFilters(false);
-			}
+        // Two broad Side shelves are the first stable frequency-dependent stage:
+        // low frequencies and high frequencies are matched independently.
+        targetSideLowGainDb = juce::jlimit(-9.0f, 9.0f, lowAverage * 0.70f) * stereoScale;
+        targetSideHighGainDb = juce::jlimit(-9.0f, 9.0f, highAverage * 0.70f) * stereoScale;
 
-			const float l = left[i];
-			const float r = right != nullptr ? right[i] : l;
+        smoothedTiltDb.setTargetValue(juce::jlimit(-6.0f, 6.0f, tiltDb));
 
-			float mid = 0.5f * (l + r);
-			float side = right != nullptr ? 0.5f * (l - r) : 0.0f;
+        float* left = buffer.getWritePointer(0);
+        float* right = numChannels > 1 ? buffer.getWritePointer(1) : nullptr;
 
-			for (int b = 0; b < numBands; ++b)
-			{
-				const size_t idx = static_cast<size_t>(b);
-				if (std::abs(smoothedMidGainDb[idx]) > 0.02f)
-					mid = midFilters[idx].processSample(mid);
+        for (int i = 0; i < numSamples; ++i)
+        {
+            if (--samplesUntilUpdate <= 0)
+            {
+                samplesUntilUpdate = 64;
+                updateAllFilters(false);
+            }
 
-				if (right != nullptr && std::abs(smoothedSideGainDb[idx]) > 0.02f)
-					side = sideFilters[idx].processSample(side);
-			}
+            const float l = left[i];
+            const float r = right != nullptr ? right[i] : l;
+            float mid = 0.5f * (l + r);
+            float side = right != nullptr ? 0.5f * (l - r) : 0.0f;
 
-			if (std::abs(currentTiltDb) > 0.02f)
-			{
-				mid = tiltHighMid.processSample(tiltLowMid.processSample(mid));
-				if (right != nullptr)
-					side = tiltHighSide.processSample(tiltLowSide.processSample(side));
-			}
+            for (int b = 0; b < numBands; ++b)
+            {
+                const auto idx = static_cast<size_t>(b);
+                if (std::abs(smoothedMidGainDb[idx]) > 0.02f)
+                    mid = midFilters[idx].processSample(mid);
+            }
 
-			if (right != nullptr)
-			{
-				left[i] = mid + side;
-				right[i] = mid - side;
-			}
-			else
-			{
-				left[i] = mid;
-			}
-		}
-	}
+            if (right != nullptr)
+            {
+                side = sideLowShelf.processSample(side);
+                side = sideHighShelf.processSample(side);
+            }
+
+            if (std::abs(currentTiltDb) > 0.02f)
+            {
+                mid = tiltHighMid.processSample(tiltLowMid.processSample(mid));
+                if (right != nullptr)
+                    side = tiltHighSide.processSample(tiltLowSide.processSample(side));
+            }
+
+            if (right != nullptr)
+            {
+                left[i] = mid + side;
+                right[i] = mid - side;
+            }
+            else
+            {
+                left[i] = mid;
+            }
+        }
+    }
 
 private:
-	void updateAllFilters(bool immediate) noexcept
-	{
-		constexpr float bandQ = 3.6f;
+    void updateAllFilters(bool immediate) noexcept
+    {
+        constexpr float bandQ = 3.6f;
 
-		for (int b = 0; b < numBands; ++b)
-		{
-			const size_t idx = static_cast<size_t>(b);
+        for (int b = 0; b < numBands; ++b)
+        {
+            const auto idx = static_cast<size_t>(b);
+            if (immediate)
+                smoothedMidGainDb[idx] = targetMidGainDb[idx];
+            else
+                smoothedMidGainDb[idx] += coeffSmoothingAlpha *
+                    (targetMidGainDb[idx] - smoothedMidGainDb[idx]);
 
-			if (immediate)
-			{
-				smoothedMidGainDb[idx] = targetMidGainDb[idx];
-				smoothedSideGainDb[idx] = targetSideGainDb[idx];
-			}
-			else
-			{
-				smoothedMidGainDb[idx] += coeffSmoothingAlpha * (targetMidGainDb[idx] - smoothedMidGainDb[idx]);
-				smoothedSideGainDb[idx] += coeffSmoothingAlpha * (targetSideGainDb[idx] - smoothedSideGainDb[idx]);
-			}
+            // Always refresh coefficients, including the return to 0 dB.
+            midFilters[idx].setPeak(bandCosOmega[idx], bandSinOmega[idx],
+                                    bandQ, smoothedMidGainDb[idx]);
+        }
 
-			if (std::abs(smoothedMidGainDb[idx]) > 0.02f)
-				midFilters[idx].setPeak(bandCosOmega[idx], bandSinOmega[idx], bandQ, smoothedMidGainDb[idx]);
+        if (immediate)
+        {
+            smoothedSideLowGainDb = targetSideLowGainDb;
+            smoothedSideHighGainDb = targetSideHighGainDb;
+        }
+        else
+        {
+            smoothedSideLowGainDb += coeffSmoothingAlpha *
+                (targetSideLowGainDb - smoothedSideLowGainDb);
+            smoothedSideHighGainDb += coeffSmoothingAlpha *
+                (targetSideHighGainDb - smoothedSideHighGainDb);
+        }
 
-			if (std::abs(smoothedSideGainDb[idx]) > 0.02f)
-				sideFilters[idx].setPeak(bandCosOmega[idx], bandSinOmega[idx], bandQ, smoothedSideGainDb[idx]);
-		}
+        // Updating at 64-sample intervals keeps coefficient work bounded and
+        // avoids stale filters when a requested correction returns to zero.
+        sideLowShelf.setLowShelf(sideLowCosOmega, sideLowSinOmega, 0.707f,
+                                 smoothedSideLowGainDb);
+        sideHighShelf.setHighShelf(sideHighCosOmega, sideHighSinOmega, 0.707f,
+                                   smoothedSideHighGainDb);
 
-		currentTiltDb = immediate ? smoothedTiltDb.getTargetValue() : smoothedTiltDb.skip(64);
-		if (std::abs(currentTiltDb) > 0.02f)
-		{
-			const float halfTilt = currentTiltDb * 0.5f;
-			tiltLowMid.setLowShelf(tiltLowCosOmega, tiltLowSinOmega, 0.707f, -halfTilt);
-			tiltHighMid.setHighShelf(tiltHighCosOmega, tiltHighSinOmega, 0.707f, halfTilt);
-			tiltLowSide.setLowShelf(tiltLowCosOmega, tiltLowSinOmega, 0.707f, -halfTilt);
-			tiltHighSide.setHighShelf(tiltHighCosOmega, tiltHighSinOmega, 0.707f, halfTilt);
-		}
-	}
+        currentTiltDb = immediate ? smoothedTiltDb.getTargetValue() : smoothedTiltDb.skip(64);
+        const float halfTilt = currentTiltDb * 0.5f;
+        tiltLowMid.setLowShelf(tiltLowCosOmega, tiltLowSinOmega, 0.707f, -halfTilt);
+        tiltHighMid.setHighShelf(tiltHighCosOmega, tiltHighSinOmega, 0.707f, halfTilt);
+        tiltLowSide.setLowShelf(tiltLowCosOmega, tiltLowSinOmega, 0.707f, -halfTilt);
+        tiltHighSide.setHighShelf(tiltHighCosOmega, tiltHighSinOmega, 0.707f, halfTilt);
+    }
 
-	double sampleRate = 44100.0;
-	int samplesUntilUpdate = 0;
-	float coeffSmoothingAlpha = 0.18f;
-	float currentTiltDb = 0.0f;
+    double sampleRate = 44100.0;
+    int samplesUntilUpdate = 0;
+    float coeffSmoothingAlpha = 0.18f;
+    float currentTiltDb = 0.0f;
 
-	std::array<float, numBands> centerFreqs{};
-	std::array<float, numBands> bandCosOmega{};
-	std::array<float, numBands> bandSinOmega{};
-	float tiltLowCosOmega = 0.0f;
-	float tiltLowSinOmega = 0.0f;
-	float tiltHighCosOmega = 0.0f;
-	float tiltHighSinOmega = 0.0f;
-	std::array<float, numBands> targetMidGainDb{};
-	std::array<float, numBands> targetSideGainDb{};
-	std::array<float, numBands> smoothedMidGainDb{};
-	std::array<float, numBands> smoothedSideGainDb{};
+    std::array<float, numBands> centerFreqs{};
+    std::array<float, numBands> bandCosOmega{};
+    std::array<float, numBands> bandSinOmega{};
+    float sideLowCosOmega = 0.0f, sideLowSinOmega = 0.0f;
+    float sideHighCosOmega = 0.0f, sideHighSinOmega = 0.0f;
+    float tiltLowCosOmega = 0.0f, tiltLowSinOmega = 0.0f;
+    float tiltHighCosOmega = 0.0f, tiltHighSinOmega = 0.0f;
 
-	std::array<Biquad, numBands> midFilters;
-	std::array<Biquad, numBands> sideFilters;
+    std::array<float, numBands> targetMidGainDb{};
+    std::array<float, numBands> smoothedMidGainDb{};
+    float targetSideLowGainDb = 0.0f;
+    float targetSideHighGainDb = 0.0f;
+    float smoothedSideLowGainDb = 0.0f;
+    float smoothedSideHighGainDb = 0.0f;
 
-	juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedTiltDb;
-	Biquad tiltLowMid;
-	Biquad tiltHighMid;
-	Biquad tiltLowSide;
-	Biquad tiltHighSide;
+    std::array<Biquad, numBands> midFilters;
+    Biquad sideLowShelf;
+    Biquad sideHighShelf;
+    Biquad tiltLowMid;
+    Biquad tiltHighMid;
+    Biquad tiltLowSide;
+    Biquad tiltHighSide;
+
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedTiltDb;
 };
