@@ -95,7 +95,6 @@ public:
 			analyzedFrames = 0;
 			accumMidPower.fill(0.0);
 			accumSidePower.fill(0.0);
-			state.store(static_cast<int>(State::Listening), std::memory_order_release);
 		}
 
 		if (state.load(std::memory_order_acquire) != static_cast<int>(State::Listening))
