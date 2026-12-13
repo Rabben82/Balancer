@@ -167,7 +167,7 @@ public:
 			return;
 
 		const float matchScale = juce::jlimit(0.0f, 1.0f, matchAmountPct * 0.01f);
-		// Diagnostik: Stereo Match ska vara helt frikopplad från Match Amount.
+		// Stereo Match är en separat kontroll och ska inte påverkas av Match Amount.
 		const float stereoScale = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
 
 		for (int b = 0; b < numBands; ++b)
@@ -176,27 +176,37 @@ public:
 			float targetM = 0.0f;
 			float targetS = 0.0f;
 
-			if (learnedProfile.isValid && matchScale > 0.0001f)
+			if (learnedProfile.isValid)
 			{
-				const float rawDiffM = targetProfile.targetMidDb[idx] - learnedProfile.midDb[idx];
+				if (matchScale > 0.0001f)
+				{
+					const float rawDiffM = targetProfile.targetMidDb[idx] - learnedProfile.midDb[idx];
+					targetM = juce::jlimit(-9.0f, 9.0f, rawDiffM * 0.75f) * matchScale;
+				}
 
-				// Stereo Match ska korrigera Side i förhållande till Mid,
-				// inte försöka EQ-matcha Side-kanalens absoluta spektrum.
-				// Skillnaden mellan Side och Mid i dB motsvarar Side/Mid-
-				// energiförhållandet för det aktuella frekvensbandet.
+				// Matcha Side/Mid-energiförhållandet per frekvensband.
+				// Profilvärdena är normaliserade mot Mid-medelvärdet, vilket
+				// bevarar skillnaden Side minus Mid.
 				const float learnedWidthDb = juce::jlimit(
 					-36.0f, 6.0f, learnedProfile.sideDb[idx] - learnedProfile.midDb[idx]);
 				const float targetWidthDb = juce::jlimit(
 					-36.0f, 6.0f, targetProfile.targetSideDb[idx] - targetProfile.targetMidDb[idx]);
 				const float widthDifferenceDb = targetWidthDb - learnedWidthDb;
 
-				targetM = juce::jlimit(-9.0f, 9.0f, rawDiffM * 0.75f) * matchScale;
+				// Skydda mot stora förstärkningar i band där Learn knappt
+				// hittade någon Side-energi. En sådan signal går inte att
+				// bredda på ett tillförlitligt sätt med en enkel Side-gain.
+				constexpr float minimumLearnedSideDbForBoost = -60.0f;
+				const bool hasUsableSideForBoost =
+					learnedProfile.sideDb[idx] >= minimumLearnedSideDbForBoost;
+				const float safeWidthDifferenceDb =
+					(widthDifferenceDb > 0.0f && !hasUsableSideForBoost)
+						? 0.0f
+						: widthDifferenceDb;
 
-				// Tillfälligt diagnostiktest: den vanliga frekvensberoende
-				// korrigeringen kopplas ur så att vi isolerar Side-signalvägen.
-				// Den ersätts längre ned av en tydlig, bredbands Side-ökning.
-				// Ta bort testet när signalvägen har verifierats.
-				targetS = 0.0f;
+				// Begränsa varje bands korrigering för att undvika extrema
+				// förändringar och låt Stereo Match styra styrkan separat.
+				targetS = juce::jlimit(-6.0f, 6.0f, safeWidthDifferenceDb * 0.65f) * stereoScale;
 			}
 
 			targetMidGainDb[idx] = targetM;
@@ -241,11 +251,6 @@ public:
 
 			if (right != nullptr)
 			{
-				// DIAGNOSTIK: Stereo Match 100 % ger +6 dB på Side,
-				// oberoende av Learn och Match Amount.
-				const float diagnosticSideGainDb = 6.0f * stereoScale;
-				side *= juce::Decibels::decibelsToGain(diagnosticSideGainDb);
-
 				left[i] = mid + side;
 				right[i] = mid - side;
 			}
