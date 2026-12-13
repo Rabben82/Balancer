@@ -256,9 +256,6 @@ private:
 				smoothedSideGainDb[idx] += coeffSmoothingAlpha * (targetSideGainDb[idx] - smoothedSideGainDb[idx]);
 			}
 
-			const float freq = juce::jlimit(10.0f, static_cast<float>(sampleRate * 0.45),
-				centerFreqs[idx]);
-
 			if (std::abs(smoothedMidGainDb[idx]) > 0.02f)
 				midFilters[idx].setPeak(bandCosOmega[idx], bandSinOmega[idx], bandQ, smoothedMidGainDb[idx]);
 
