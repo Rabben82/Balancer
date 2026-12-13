@@ -42,6 +42,11 @@ public:
 	BalancerEngine& getEngine() noexcept { return engine; }
 	const BalancerEngine& getEngine() const noexcept { return engine; }
 
+	void setMasterMode(bool enabled) noexcept;
+	void setProfileIndex(int index) noexcept;
+	bool getMasterMode() const noexcept { return masterMode.load(std::memory_order_relaxed); }
+	int getProfileIndex() const noexcept { return profileIndex.load(std::memory_order_relaxed); }
+
 	// Parameter-ID:n
 	static constexpr const char* matchAmountId = "matchAmount";
 	static constexpr const char* stereoMatchId = "stereoMatch";
@@ -59,6 +64,8 @@ private:
 
 	juce::AudioProcessorValueTreeState parameters;
 	BalancerEngine engine;
+	std::atomic<bool> masterMode{ false };
+	std::atomic<int> profileIndex{ 0 };
 
 	JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(BalancerAudioProcessor)
 };
