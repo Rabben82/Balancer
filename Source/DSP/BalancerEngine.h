@@ -80,6 +80,9 @@ public:
 	float getStereoLowCorrectionDb() const noexcept { return matchProcessor.getStereoLowCorrectionDb(); }
 	float getStereoHighCorrectionDb() const noexcept { return matchProcessor.getStereoHighCorrectionDb(); }
 	bool hasLearnedStereoProfile() const noexcept { return matchProcessor.hasLearnedStereoProfile(); }
+	float getMeasuredLowSideDeltaDb() const noexcept { return matchProcessor.getMeasuredLowSideDeltaDb(); }
+	float getMeasuredHighSideDeltaDb() const noexcept { return matchProcessor.getMeasuredHighSideDeltaDb(); }
+	bool hasMeasurableSideSignal() const noexcept { return matchProcessor.hasMeasurableSideSignal(); }
 
 	// Mätare & Auto Gain-status till UI
 	float getInputLevelL() const noexcept { return gainProcessor.getInputLevelL(); }
