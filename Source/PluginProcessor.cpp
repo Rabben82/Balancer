@@ -238,6 +238,10 @@ void BalancerAudioProcessor::setStateInformation(
 
 		parameters.replaceState(restoredState);
 
+		// Återställ den sparade Learn-profilen till analysmotorn.
+		// Utan detta lästes profilen ur XML men användes aldrig av DSP-motorn.
+		engine.restoreLearnedProfile(restoredProfile);
+
 		// ValueTree restore sker utanför processBlock; spegla UI-state till atomics.
 		masterMode.store(static_cast<bool>(parameters.state.getProperty(masterModeProp, false)), std::memory_order_relaxed);
 		profileIndex.store(juce::jmax(0, static_cast<int>(parameters.state.getProperty(profileIndexProp, 0))), std::memory_order_relaxed);
