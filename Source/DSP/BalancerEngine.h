@@ -83,6 +83,10 @@ public:
 	float getMeasuredLowSideDeltaDb() const noexcept { return matchProcessor.getMeasuredLowSideDeltaDb(); }
 	float getMeasuredHighSideDeltaDb() const noexcept { return matchProcessor.getMeasuredHighSideDeltaDb(); }
 	bool hasMeasurableSideSignal() const noexcept { return matchProcessor.hasMeasurableSideSignal(); }
+	float getMeasuredLowBandDeltaDb() const noexcept { return matchProcessor.getMeasuredLowBandDeltaDb(); }
+	float getMeasuredHighBandDeltaDb() const noexcept { return matchProcessor.getMeasuredHighBandDeltaDb(); }
+	bool hasMeasuredLowBandSignal() const noexcept { return matchProcessor.hasMeasuredLowBandSignal(); }
+	bool hasMeasuredHighBandSignal() const noexcept { return matchProcessor.hasMeasuredHighBandSignal(); }
 
 	// Mätare & Auto Gain-status till UI
 	float getInputLevelL() const noexcept { return gainProcessor.getInputLevelL(); }

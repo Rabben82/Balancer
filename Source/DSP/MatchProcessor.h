@@ -53,6 +53,13 @@ private:
                 (a + 1.0) + (a - 1.0) * cosine - beta);
         }
 
+        void setBandPass(float cosine, float sine, float q) noexcept
+        {
+            const double alpha = static_cast<double>(sine) / (2.0 * static_cast<double>(q));
+            const double denominator = 1.0 + alpha;
+            setNormalized(alpha, 0.0, -alpha, denominator, -2.0 * cosine, 1.0 - alpha);
+        }
+
         void setHighShelf(float cosine, float sine, float slope, float gainDb) noexcept
         {
             const double a = std::pow(10.0, static_cast<double>(gainDb) / 40.0);
@@ -98,6 +105,10 @@ public:
     float getMeasuredLowSideDeltaDb() const noexcept { return diagnosticMeasuredLowDeltaDb.load(std::memory_order_relaxed); }
     float getMeasuredHighSideDeltaDb() const noexcept { return diagnosticMeasuredHighDeltaDb.load(std::memory_order_relaxed); }
     bool hasMeasurableSideSignal() const noexcept { return diagnosticHasSideSignal.load(std::memory_order_relaxed); }
+    float getMeasuredLowBandDeltaDb() const noexcept { return diagnosticLowBandDeltaDb.load(std::memory_order_relaxed); }
+    float getMeasuredHighBandDeltaDb() const noexcept { return diagnosticHighBandDeltaDb.load(std::memory_order_relaxed); }
+    bool hasMeasuredLowBandSignal() const noexcept { return diagnosticHasLowBandSignal.load(std::memory_order_relaxed); }
+    bool hasMeasuredHighBandSignal() const noexcept { return diagnosticHasHighBandSignal.load(std::memory_order_relaxed); }
 
     void prepare(double newSampleRate, int /*maxBlockSize*/, int /*numChannels*/)
     {
@@ -127,6 +138,16 @@ public:
         // low/high frequency width contour without cascading 32 narrow Side EQs.
         makeOmega(280.0, sideLowCosOmega, sideLowSinOmega);
         makeOmega(5200.0, sideHighCosOmega, sideHighSinOmega);
+
+        // Analysis-only band-pass filters around 110 Hz and 8 kHz.
+        float lowMonitorCos = 0.0f, lowMonitorSin = 0.0f;
+        float highMonitorCos = 0.0f, highMonitorSin = 0.0f;
+        makeOmega(110.0, lowMonitorCos, lowMonitorSin);
+        makeOmega(8000.0, highMonitorCos, highMonitorSin);
+        lowBandInputMonitor.setBandPass(lowMonitorCos, lowMonitorSin, 0.65f);
+        lowBandOutputMonitor.setBandPass(lowMonitorCos, lowMonitorSin, 0.65f);
+        highBandInputMonitor.setBandPass(highMonitorCos, highMonitorSin, 0.65f);
+        highBandOutputMonitor.setBandPass(highMonitorCos, highMonitorSin, 0.65f);
         makeOmega(650.0, tiltLowCosOmega, tiltLowSinOmega);
         makeOmega(1500.0, tiltHighCosOmega, tiltHighSinOmega);
 
@@ -144,6 +165,10 @@ public:
 
         sideLowShelf.reset();
         sideHighShelf.reset();
+        lowBandInputMonitor.reset();
+        lowBandOutputMonitor.reset();
+        highBandInputMonitor.reset();
+        highBandOutputMonitor.reset();
         tiltLowMid.reset();
         tiltHighMid.reset();
         tiltLowSide.reset();
@@ -157,6 +182,12 @@ public:
         diagnosticMeasuredLowDeltaDb.store(0.0f, std::memory_order_relaxed);
         diagnosticMeasuredHighDeltaDb.store(0.0f, std::memory_order_relaxed);
         diagnosticHasSideSignal.store(false, std::memory_order_relaxed);
+        diagnosticLowBandDeltaDb.store(0.0f, std::memory_order_relaxed);
+        diagnosticHighBandDeltaDb.store(0.0f, std::memory_order_relaxed);
+        smoothedLowBandRatio = 1.0f;
+        smoothedHighBandRatio = 1.0f;
+        diagnosticHasLowBandSignal.store(false, std::memory_order_relaxed);
+        diagnosticHasHighBandSignal.store(false, std::memory_order_relaxed);
     }
 
     void process(juce::AudioBuffer<float>& buffer,
@@ -258,6 +289,10 @@ public:
         double sideInputPower = 0.0;
         double sideAfterLowPower = 0.0;
         double sideAfterHighPower = 0.0;
+        double lowBandInputPower = 0.0;
+        double lowBandOutputPower = 0.0;
+        double highBandInputPower = 0.0;
+        double highBandOutputPower = 0.0;
 
         for (int i = 0; i < numSamples; ++i)
         {
@@ -282,10 +317,20 @@ public:
             if (right != nullptr)
             {
                 sideInputPower += static_cast<double>(side) * side;
+                const float lowBandInput = lowBandInputMonitor.processSample(side);
+                const float highBandInput = highBandInputMonitor.processSample(side);
+                lowBandInputPower += static_cast<double>(lowBandInput) * lowBandInput;
+                highBandInputPower += static_cast<double>(highBandInput) * highBandInput;
+
                 side = sideLowShelf.processSample(side);
                 sideAfterLowPower += static_cast<double>(side) * side;
                 side = sideHighShelf.processSample(side);
                 sideAfterHighPower += static_cast<double>(side) * side;
+
+                const float lowBandOutput = lowBandOutputMonitor.processSample(side);
+                const float highBandOutput = highBandOutputMonitor.processSample(side);
+                lowBandOutputPower += static_cast<double>(lowBandOutput) * lowBandOutput;
+                highBandOutputPower += static_cast<double>(highBandOutput) * highBandOutput;
             }
 
             if (std::abs(currentTiltDb) > 0.02f)
@@ -306,7 +351,28 @@ public:
             }
         }
 
-        // Actual block RMS change in Side signal across each shelf stage.
+        // Compare matching frequency bands before and after the full shelf chain.
+        if (right != nullptr && lowBandInputPower > 1.0e-12)
+        {
+            const double ratio = juce::jmax(1.0e-12, lowBandOutputPower) / lowBandInputPower;
+            smoothedLowBandRatio += 0.12f * (static_cast<float>(ratio) - smoothedLowBandRatio);
+            const float deltaDb = 10.0f * std::log10(juce::jmax(1.0e-12f, smoothedLowBandRatio));
+            diagnosticLowBandDeltaDb.store(juce::jlimit(-60.0f, 24.0f, deltaDb), std::memory_order_relaxed);
+            diagnosticHasLowBandSignal.store(true, std::memory_order_relaxed);
+        }
+        else diagnosticHasLowBandSignal.store(false, std::memory_order_relaxed);
+
+        if (right != nullptr && highBandInputPower > 1.0e-12)
+        {
+            const double ratio = juce::jmax(1.0e-12, highBandOutputPower) / highBandInputPower;
+            smoothedHighBandRatio += 0.12f * (static_cast<float>(ratio) - smoothedHighBandRatio);
+            const float deltaDb = 10.0f * std::log10(juce::jmax(1.0e-12f, smoothedHighBandRatio));
+            diagnosticHighBandDeltaDb.store(juce::jlimit(-60.0f, 24.0f, deltaDb), std::memory_order_relaxed);
+            diagnosticHasHighBandSignal.store(true, std::memory_order_relaxed);
+        }
+        else diagnosticHasHighBandSignal.store(false, std::memory_order_relaxed);
+
+        // Existing broadband Side RMS measurements are kept as secondary diagnostics.
         if (right != nullptr && sideInputPower > 1.0e-12)
         {
             const double lowRatio = juce::jmax(1.0e-12, sideAfterLowPower) / sideInputPower;
@@ -392,6 +458,12 @@ private:
     std::atomic<float> diagnosticMeasuredLowDeltaDb{ 0.0f };
     std::atomic<float> diagnosticMeasuredHighDeltaDb{ 0.0f };
     std::atomic<bool> diagnosticHasSideSignal{ false };
+    std::atomic<float> diagnosticLowBandDeltaDb{ 0.0f };
+    std::atomic<float> diagnosticHighBandDeltaDb{ 0.0f };
+    std::atomic<bool> diagnosticHasLowBandSignal{ false };
+    std::atomic<bool> diagnosticHasHighBandSignal{ false };
+    float smoothedLowBandRatio = 1.0f;
+    float smoothedHighBandRatio = 1.0f;
 
     std::array<float, numBands> targetMidGainDb{};
     std::array<float, numBands> smoothedMidGainDb{};
@@ -403,6 +475,10 @@ private:
     std::array<Biquad, numBands> midFilters;
     Biquad sideLowShelf;
     Biquad sideHighShelf;
+    Biquad lowBandInputMonitor;
+    Biquad lowBandOutputMonitor;
+    Biquad highBandInputMonitor;
+    Biquad highBandOutputMonitor;
     Biquad tiltLowMid;
     Biquad tiltHighMid;
     Biquad tiltLowSide;
