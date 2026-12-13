@@ -40,6 +40,7 @@ public:
 	{
 		state.store(static_cast<int>(State::Idle), std::memory_order_relaxed);
 		progress.store(0.0f, std::memory_order_relaxed);
+		startRequested.store(false, std::memory_order_relaxed);
 		profileReady.store(false, std::memory_order_relaxed);
 
 		ringMid.fill(0.0f);
@@ -55,18 +56,11 @@ public:
 
 	void startLearn() noexcept
 	{
-		// Nollställ ackumulatorer och starta 5-sekunders lyssning
-		ringMid.fill(0.0f);
-		ringSide.fill(0.0f);
-		writePos = 0;
-		samplesSinceLastHop = 0;
-		collectedSamples = 0;
-		analyzedFrames = 0;
-		accumMidPower.fill(0.0);
-		accumSidePower.fill(0.0);
-
-		profileReady.store(false, std::memory_order_relaxed);
+		// UI-tråden begär en ny analys. Alla analysbuffertar nollställs sedan
+		// av process()-tråden, som ensam äger dem.
 		progress.store(0.0f, std::memory_order_relaxed);
+		profileReady.store(false, std::memory_order_release);
+		startRequested.store(true, std::memory_order_release);
 		state.store(static_cast<int>(State::Listening), std::memory_order_release);
 	}
 
@@ -81,6 +75,21 @@ public:
 
 	void process(const juce::AudioBuffer<float>& buffer)
 	{
+		// Audio-tråden är ensam ägare till ringbuffertar och ackumulatorer.
+		// Startbegäran från UI appliceras säkert vid blockgränsen.
+		if (startRequested.exchange(false, std::memory_order_acq_rel))
+		{
+			ringMid.fill(0.0f);
+			ringSide.fill(0.0f);
+			writePos = 0;
+			samplesSinceLastHop = 0;
+			collectedSamples = 0;
+			analyzedFrames = 0;
+			accumMidPower.fill(0.0);
+			accumSidePower.fill(0.0);
+			state.store(static_cast<int>(State::Listening), std::memory_order_release);
+		}
+
 		if (state.load(std::memory_order_acquire) != static_cast<int>(State::Listening))
 			return;
 
@@ -111,7 +120,10 @@ public:
 			if (samplesSinceLastHop >= hopSize)
 			{
 				samplesSinceLastHop = 0;
-				analyzeCurrentFrame();
+				// Vänta tills hela FFT-fönstret innehåller nytt ljud; annars
+				// skulle första analysen till hälften bestå av nollor.
+				if (collectedSamples >= fftSize)
+					analyzeCurrentFrame();
 			}
 
 			if (collectedSamples >= totalTargetSamples)
@@ -289,15 +301,14 @@ private:
 		}
 		else
 		{
-			// Om hela 5-sekundersfönstret var helt tyst: skapa en platt neutral profil
-			result.midDb.fill(0.0f);
-			result.sideDb.fill(0.0f);
-			result.isValid = true;
+			// Ingen giltig analys betyder att Learn misslyckades (t.ex. tystnad).
+			// En neutral profil skulle felaktigt se ut som en lyckad inlärning.
+			result.isValid = false;
 		}
 
 		completedProfile = result;
 		progress.store(1.0f, std::memory_order_relaxed);
-		profileReady.store(true, std::memory_order_release);
+		profileReady.store(result.isValid, std::memory_order_release);
 		state.store(static_cast<int>(State::Learned), std::memory_order_release);
 	}
 
@@ -326,6 +337,7 @@ private:
 	SpectralProfile completedProfile;
 
 	std::atomic<int>   state{ static_cast<int>(State::Idle) };
+	std::atomic<bool>  startRequested{ false };
 	std::atomic<float> progress{ 0.0f };
 	std::atomic<bool>  profileReady{ false };
 };

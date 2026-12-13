@@ -102,8 +102,8 @@ void BalancerAudioProcessor::processBlock(
 	params.autoGain = parameters.getRawParameterValue(autoGainId)->load() >= 0.5f;
 	params.outputDb = parameters.getRawParameterValue(outputId)->load();
 	params.bypassed = parameters.getRawParameterValue(bypassId)->load() >= 0.5f;
-	params.isMasterMode = static_cast<bool>(parameters.state.getProperty(masterModeProp, false));
-	params.profileIndex = static_cast<int>(parameters.state.getProperty(profileIndexProp, 0));
+	params.isMasterMode = masterMode.load(std::memory_order_relaxed);
+	params.profileIndex = profileIndex.load(std::memory_order_relaxed);
 
 	engine.process(buffer, params);
 }
@@ -147,6 +147,19 @@ void BalancerAudioProcessor::changeProgramName(
 	const juce::String&)
 {}
 
+void BalancerAudioProcessor::setMasterMode(bool enabled) noexcept
+{
+	masterMode.store(enabled, std::memory_order_relaxed);
+	parameters.state.setProperty(masterModeProp, enabled, nullptr);
+}
+
+void BalancerAudioProcessor::setProfileIndex(int index) noexcept
+{
+	const int safeIndex = juce::jmax(0, index);
+	profileIndex.store(safeIndex, std::memory_order_relaxed);
+	parameters.state.setProperty(profileIndexProp, safeIndex, nullptr);
+}
+
 void BalancerAudioProcessor::getStateInformation(
 	juce::MemoryBlock& destData)
 {
@@ -167,6 +180,10 @@ void BalancerAudioProcessor::setStateInformation(
 	{
 		parameters.replaceState(
 			juce::ValueTree::fromXml(*xml));
+
+		// ValueTree restore sker utanför processBlock; spegla UI-state till atomics.
+		masterMode.store(static_cast<bool>(parameters.state.getProperty(masterModeProp, false)), std::memory_order_relaxed);
+		profileIndex.store(juce::jmax(0, static_cast<int>(parameters.state.getProperty(profileIndexProp, 0))), std::memory_order_relaxed);
 	}
 }
 

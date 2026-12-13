@@ -1,13 +1,26 @@
-
 cmake_minimum_required(VERSION 3.22)
 
 project(Balancer VERSION 1.0.0)
 
-# Sökvägen till din JUCE-installation
-add_subdirectory(
-    "C:/Users/chris/source/repos/JUCE"
-    JUCE
-)
+# Configure with -DBALANCER_JUCE_PATH="C:/path/to/JUCE" or set JUCE_PATH.
+set(BALANCER_JUCE_PATH "" CACHE PATH "Path to the JUCE source directory")
+
+if(NOT BALANCER_JUCE_PATH AND DEFINED ENV{JUCE_PATH})
+    set(BALANCER_JUCE_PATH "$ENV{JUCE_PATH}")
+endif()
+
+if(NOT BALANCER_JUCE_PATH AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../JUCE/CMakeLists.txt")
+    set(BALANCER_JUCE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/../JUCE")
+endif()
+
+if(NOT BALANCER_JUCE_PATH OR NOT EXISTS "${BALANCER_JUCE_PATH}/CMakeLists.txt")
+    message(FATAL_ERROR
+        "JUCE was not found. Set BALANCER_JUCE_PATH to your JUCE source directory, "
+        "or set the JUCE_PATH environment variable."
+    )
+endif()
+
+add_subdirectory("${BALANCER_JUCE_PATH}" JUCE)
 
 juce_add_plugin(Balancer
     COMPANY_NAME "Altered Sound"
@@ -19,10 +32,9 @@ juce_add_plugin(Balancer
     PRODUCT_NAME "Balancer"
 
     FORMATS VST3
+    VST3_CAN_REPLACE_VST2 FALSE
 
-	VST3_CAN_REPLACE_VST2 FALSE
-
-	IS_SYNTH FALSE
+    IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
     NEEDS_MIDI_OUTPUT FALSE
     IS_MIDI_EFFECT FALSE
