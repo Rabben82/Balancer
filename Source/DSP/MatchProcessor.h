@@ -180,9 +180,6 @@ public:
                     const float tonalDifference =
                         targetProfile.targetMidDb[idx] - learnedProfile.midDb[idx];
                     targetMid = juce::jlimit(-9.0f, 9.0f, tonalDifference * 0.75f) * matchScale;
-                    const float tonalDifference =
-                        targetProfile.targetMidDb[idx] - learnedProfile.midDb[idx];
-                    targetMid = juce::jlimit(-9.0f, 9.0f, tonalDifference * 0.75f) * matchScale;
                 }
 
                 // Compare the frequency-dependent Side/Mid ratio, not the
