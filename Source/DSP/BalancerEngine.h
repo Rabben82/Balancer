@@ -68,6 +68,8 @@ public:
 	void stopLearn() noexcept { audioAnalyzer.stopLearn(); }
 	bool isLearning() const noexcept { return audioAnalyzer.isLearning(); }
 	bool hasLearnedProfile() const noexcept { return audioAnalyzer.hasLearnedProfile(); }
+	AudioAnalyzer::SpectralProfile getLearnedProfileForState() const noexcept { return audioAnalyzer.getLearnedProfileForState(); }
+	void restoreLearnedProfile(const AudioAnalyzer::SpectralProfile& profile) noexcept { audioAnalyzer.restoreLearnedProfile(profile); }
 	float getLearnProgress() const noexcept { return audioAnalyzer.getLearnProgress(); }
 	AudioAnalyzer::LearnResult getLearnResult() const noexcept { return audioAnalyzer.getLearnResult(); }
 	void clearLearnResult() noexcept { audioAnalyzer.clearLearnResult(); }
