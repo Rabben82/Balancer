@@ -359,10 +359,15 @@ void BalancerAudioProcessorEditor::timerCallback()
 		const auto prefix = value > 0.05f ? "+" : "";
 		return prefix + juce::String(value, 1) + " dB";
 	};
+	const bool hasSideSignal = engine.hasMeasurableSideSignal();
+	const float measuredLowDelta = engine.getMeasuredLowSideDeltaDb();
+	const float measuredHighDelta = engine.getMeasuredHighSideDeltaDb();
 	stereoDiagnosticLabel.setText(
 		juce::String(hasStereoLearn ? "LEARN: READY" : "LEARN: WAITING")
-		+ "  |  LOW: " + signedDb(lowCorrection)
-		+ "  |  HIGH: " + signedDb(highCorrection),
+		+ " | LOW " + signedDb(lowCorrection)
+		+ " / ACT " + (hasSideSignal ? signedDb(measuredLowDelta) : juce::String("--"))
+		+ " | HIGH " + signedDb(highCorrection)
+		+ " / ACT " + (hasSideSignal ? signedDb(measuredHighDelta) : juce::String("--")),
 		juce::dontSendNotification);
 
 	// Läs riktiga realtidsnivåer (IN och OUT) samt Auto Gain-kompensation från BalancerEngine
