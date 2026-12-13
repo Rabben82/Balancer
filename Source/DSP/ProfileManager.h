@@ -111,6 +111,10 @@ private:
 			"Snare Drum - Modern Rock", false,
 			-4.5f, 2.2f, -3.2f, 1.0f, 3.0f, 2.0f, -9.0f, -4.5f));
 
+		trackProfiles.push_back(makeProfile(
+			"Rock Guitars - Mono Low End", false,
+			-5.0f, 1.0f, -1.5f, 0.0f, 2.5f, 2.0f, -30.0f, -2.5f));
+
 		// --- MASTER PROFILES ---
 		masterProfiles.push_back(makeProfile(
 			"Modern Pop - Streaming Master", true,

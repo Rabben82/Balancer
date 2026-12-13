@@ -204,6 +204,7 @@ void BalancerAudioProcessorEditor::updateProfileList()
 		profileComboBox.addItem("Punchy Rap / Trap Lead", 4);
 		profileComboBox.addItem("Acoustic Guitar - Warm", 5);
 		profileComboBox.addItem("Snare Drum - Modern Rock", 6);
+		profileComboBox.addItem("Rock Guitars - Mono Low End", 7);
 	}
 	else
 	{
