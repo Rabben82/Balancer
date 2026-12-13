@@ -163,8 +163,10 @@ public:
         for (int b = 0; b < numBands; ++b)
         {
             const auto idx = static_cast<size_t>(b);
+            const double safeFrequency = juce::jlimit(
+                10.0, sampleRate * 0.45, static_cast<double>(centerFreqs[idx]));
             const double omega = 2.0 * juce::MathConstants<double>::pi *
-                static_cast<double>(centerFreqs[idx]) / sampleRate;
+                safeFrequency / sampleRate;
             lowShelfBasisDb[idx] = unitLowShelf.getMagnitudeDb(static_cast<float>(omega));
             highShelfBasisDb[idx] = unitHighShelf.getMagnitudeDb(static_cast<float>(omega));
         }
