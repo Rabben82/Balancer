@@ -163,10 +163,10 @@ public:
         const float matchScale = juce::jlimit(0.0f, 1.0f, matchAmountPct * 0.01f);
         const float stereoScale = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
 
-        double lowDifferenceSum = 0.0;
-        double highDifferenceSum = 0.0;
-        int lowBandCount = 0;
-        int highBandCount = 0;
+        double lowWidthDifferenceSum = 0.0;
+        double highWidthDifferenceSum = 0.0;
+        int lowWidthBandCount = 0;
+        int highWidthBandCount = 0;
 
         for (int b = 0; b < numBands; ++b)
         {
@@ -182,42 +182,34 @@ public:
                     targetMid = juce::jlimit(-9.0f, 9.0f, tonalDifference * 0.75f) * matchScale;
                 }
 
-                const float learnedWidth = juce::jlimit(
-                    -60.0f, 6.0f, learnedProfile.sideDb[idx] - learnedProfile.midDb[idx]);
-                const float targetWidth = juce::jlimit(
+                // Compare the frequency-dependent Side/Mid ratio, not the
+                // absolute Side level. The common Mid normalization cancels out.
+                const float learnedWidthDb = juce::jlimit(
+                    -120.0f, 6.0f, learnedProfile.sideDb[idx] - learnedProfile.midDb[idx]);
+                const float targetWidthDb = juce::jlimit(
                     -36.0f, 6.0f, targetProfile.targetSideDb[idx] - targetProfile.targetMidDb[idx]);
-                const float widthDifference = targetWidth - learnedWidth;
+                const float widthDifferenceDb = juce::jlimit(
+                    -24.0f, 18.0f, targetWidthDb - learnedWidthDb);
 
-                // If Side is effectively absent, do not manufacture gain from numerical noise.
-                // Negative corrections remain allowed: they can always reduce existing Side.
-                constexpr float minimumRelativeSideForBoostDb = -75.0f;
-                const bool sideCanBeBoosted = learnedWidth > minimumRelativeSideForBoostDb;
+                // Do not boost an effectively absent Side signal: EQ cannot
+                // create genuine stereo information from a mono band.
+                // Reductions remain valid and can make an already-wide band narrower.
+                constexpr float minimumSideForBoostDb = -75.0f;
+                const bool canBoostSide = learnedWidthDb > minimumSideForBoostDb;
+                const bool includeWidthCorrection = canBoostSide || widthDifferenceDb < 0.0f;
 
-                if (sideCanBeBoosted)
+                if (includeWidthCorrection)
                 {
                     if (b <= 10)
                     {
-                        lowDifferenceSum += widthDifference;
-                        ++lowBandCount;
+                        lowWidthDifferenceSum += widthDifferenceDb;
+                        ++lowWidthBandCount;
                     }
+
                     if (b >= 21)
                     {
-                        highDifferenceSum += widthDifference;
-                        ++highBandCount;
-                    }
-                }
-                else
-                {
-                    // A very narrow/mono band may still be narrowed, never boosted.
-                    if (b <= 10 && widthDifference < 0.0f)
-                    {
-                        lowDifferenceSum += widthDifference;
-                        ++lowBandCount;
-                    }
-                    if (b >= 21 && widthDifference < 0.0f)
-                    {
-                        highDifferenceSum += widthDifference;
-                        ++highBandCount;
+                        highWidthDifferenceSum += widthDifferenceDb;
+                        ++highWidthBandCount;
                     }
                 }
             }
@@ -225,15 +217,15 @@ public:
             targetMidGainDb[idx] = targetMid;
         }
 
-        const float lowAverage = lowBandCount > 0
-            ? static_cast<float>(lowDifferenceSum / lowBandCount) : 0.0f;
-        const float highAverage = highBandCount > 0
-            ? static_cast<float>(highDifferenceSum / highBandCount) : 0.0f;
+        const float lowWidthDifferenceDb = lowWidthBandCount > 0
+            ? static_cast<float>(lowWidthDifferenceSum / lowWidthBandCount) : 0.0f;
+        const float highWidthDifferenceDb = highWidthBandCount > 0
+            ? static_cast<float>(highWidthDifferenceSum / highWidthBandCount) : 0.0f;
 
-        // Two broad Side shelves are the first stable frequency-dependent stage:
-        // low frequencies and high frequencies are matched independently.
-        targetSideLowGainDb = juce::jlimit(-9.0f, 9.0f, lowAverage * 0.70f) * stereoScale;
-        targetSideHighGainDb = juce::jlimit(-9.0f, 9.0f, highAverage * 0.70f) * stereoScale;
+        // Learn now determines the low/high Side contour. Stereo Match scales
+        // these corrections independently of Match Amount.
+        targetSideLowGainDb = juce::jlimit(-18.0f, 12.0f, lowWidthDifferenceDb) * stereoScale;
+        targetSideHighGainDb = juce::jlimit(-12.0f, 12.0f, highWidthDifferenceDb) * stereoScale;
 
         smoothedTiltDb.setTargetValue(juce::jlimit(-6.0f, 6.0f, tiltDb));
 
