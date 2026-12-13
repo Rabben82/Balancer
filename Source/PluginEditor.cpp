@@ -60,7 +60,7 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	abButton.setToggleState(true, juce::dontSendNotification);
 	abButton.setButtonText(""); // Texten ritas skarpt med aktiv halva i paintOverChildren
 	abButton.getProperties().set("isABButton", true);
-	abButton.getProperties().set("isStateA", true);
+	abButton.getProperties().set("isStateA", isStateA);
 	abButton.onClick = [this] { handleABClicked(); };
 	addAndMakeVisible(abButton);
 
