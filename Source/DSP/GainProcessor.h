@@ -27,8 +27,8 @@ public:
 		const double tauSeconds = 0.300;
 		rmsCoeff = static_cast<float>(1.0 - std::exp(-1.0 / (sampleRate * tauSeconds)));
 
-		// Tidskonstant för UI-mätare (~180 ms falltid)
-		meterReleaseCoeff = static_cast<float>(std::exp(-1.0 / (sampleRate * 0.180)));
+		// Tidskonstant för UI-mätare (~250 ms falltid)
+		meterReleaseCoeff = static_cast<float>(std::exp(-1.0 / (sampleRate * 0.250)));
 
 		reset();
 	}
@@ -39,9 +39,13 @@ public:
 		inMeanSquare = 0.0f;
 		outMeanSquare = 0.0f;
 		heldAutoDb = 0.0f;
-		meterEnvL = 0.0f;
-		meterEnvR = 0.0f;
+		inMeterEnvL = 0.0f;
+		inMeterEnvR = 0.0f;
+		outMeterEnvL = 0.0f;
+		outMeterEnvR = 0.0f;
 
+		inputLevelL.store(0.0f, std::memory_order_relaxed);
+		inputLevelR.store(0.0f, std::memory_order_relaxed);
 		outputLevelL.store(0.0f, std::memory_order_relaxed);
 		outputLevelR.store(0.0f, std::memory_order_relaxed);
 		autoGainCompDb.store(0.0f, std::memory_order_relaxed);
@@ -124,33 +128,47 @@ public:
 
 				buffer.setSample(ch, i, finalSample);
 
-				// Uppdatera mätar-envelope
-				const float absVal = std::abs(finalSample);
+				// Uppdatera Input- och Output-mätar-envelope
+				const float absIn = std::abs(drySample);
+				const float absOut = std::abs(finalSample);
+
 				if (ch == 0)
-					meterEnvL = absVal > meterEnvL ? absVal : meterEnvL * meterReleaseCoeff;
+				{
+					inMeterEnvL = absIn > inMeterEnvL ? absIn : inMeterEnvL * meterReleaseCoeff;
+					outMeterEnvL = absOut > outMeterEnvL ? absOut : outMeterEnvL * meterReleaseCoeff;
+				}
 				else if (ch == 1)
-					meterEnvR = absVal > meterEnvR ? absVal : meterEnvR * meterReleaseCoeff;
+				{
+					inMeterEnvR = absIn > inMeterEnvR ? absIn : inMeterEnvR * meterReleaseCoeff;
+					outMeterEnvR = absOut > outMeterEnvR ? absOut : outMeterEnvR * meterReleaseCoeff;
+				}
 			}
 		}
 
-		// Vid mono kopierar vi vänster mätare till höger
 		if (numChannels == 1)
-			meterEnvR = meterEnvL;
+		{
+			inMeterEnvR = inMeterEnvL;
+			outMeterEnvR = outMeterEnvL;
+		}
 
-		// Konvertera linjär peak till logaritmisk mätarskala (0.0 till 1.0 motsvarar -60 dBFS till 0 dBFS)
+		// Konvertera linjär peak till logaritmisk mätarskala (-36 dBFS till 0 dBFS = 3 dB per LED-segment)
 		auto toMeterNorm = [](float linearPeak) -> float
 			{
 				if (linearPeak <= 1.0e-5f)
 					return 0.0f;
-				const float db = juce::Decibels::gainToDecibels(linearPeak, -60.0f);
-				return juce::jlimit(0.0f, 1.0f, (db + 60.0f) / 60.0f);
+				const float db = juce::Decibels::gainToDecibels(linearPeak, -36.0f);
+				return juce::jlimit(0.0f, 1.0f, (db + 36.0f) / 36.0f);
 			};
 
-		outputLevelL.store(toMeterNorm(meterEnvL), std::memory_order_relaxed);
-		outputLevelR.store(toMeterNorm(meterEnvR), std::memory_order_relaxed);
+		inputLevelL.store(toMeterNorm(inMeterEnvL), std::memory_order_relaxed);
+		inputLevelR.store(toMeterNorm(inMeterEnvR), std::memory_order_relaxed);
+		outputLevelL.store(toMeterNorm(outMeterEnvL), std::memory_order_relaxed);
+		outputLevelR.store(toMeterNorm(outMeterEnvR), std::memory_order_relaxed);
 		autoGainCompDb.store(autoGainEnabled ? latestCompDb : 0.0f, std::memory_order_relaxed);
 	}
 
+	float getInputLevelL() const noexcept { return inputLevelL.load(std::memory_order_relaxed); }
+	float getInputLevelR() const noexcept { return inputLevelR.load(std::memory_order_relaxed); }
 	float getOutputLevelL() const noexcept { return outputLevelL.load(std::memory_order_relaxed); }
 	float getOutputLevelR() const noexcept { return outputLevelR.load(std::memory_order_relaxed); }
 	float getAutoGainCompDb() const noexcept { return autoGainCompDb.load(std::memory_order_relaxed); }
@@ -169,9 +187,13 @@ private:
 	float outMeanSquare = 0.0f;
 	float heldAutoDb = 0.0f;
 
-	float meterEnvL = 0.0f;
-	float meterEnvR = 0.0f;
+	float inMeterEnvL = 0.0f;
+	float inMeterEnvR = 0.0f;
+	float outMeterEnvL = 0.0f;
+	float outMeterEnvR = 0.0f;
 
+	std::atomic<float> inputLevelL{ 0.0f };
+	std::atomic<float> inputLevelR{ 0.0f };
 	std::atomic<float> outputLevelL{ 0.0f };
 	std::atomic<float> outputLevelR{ 0.0f };
 	std::atomic<float> autoGainCompDb{ 0.0f };

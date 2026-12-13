@@ -73,6 +73,8 @@ public:
 	const AudioAnalyzer& getAnalyzer() const noexcept { return audioAnalyzer; }
 
 	// Mätare & Auto Gain-status till UI
+	float getInputLevelL() const noexcept { return gainProcessor.getInputLevelL(); }
+	float getInputLevelR() const noexcept { return gainProcessor.getInputLevelR(); }
 	float getOutputLevelL() const noexcept { return gainProcessor.getOutputLevelL(); }
 	float getOutputLevelR() const noexcept { return gainProcessor.getOutputLevelR(); }
 	float getAutoGainCompDb() const noexcept { return gainProcessor.getAutoGainCompDb(); }

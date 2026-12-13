@@ -58,7 +58,9 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	handleBypassClicked(); // Synka initialt UI-tillstånd mot APVTS
 
 	abButton.setToggleState(true, juce::dontSendNotification);
-	abButton.setButtonText("A / b");
+	abButton.setButtonText(""); // Texten ritas skarpt med aktiv halva i paintOverChildren
+	abButton.getProperties().set("isABButton", true);
+	abButton.getProperties().set("isStateA", true);
 	abButton.onClick = [this] { handleABClicked(); };
 	addAndMakeVisible(abButton);
 
@@ -102,20 +104,21 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	addAndMakeVisible(learnButton);
 
 	// --- SLIDERS & ATTACHMENTS ---
-	auto setupKnob = [this](juce::Slider& slider, bool isBipolar)
+	auto setupKnob = [this](juce::Slider& slider, bool isBipolar, double defaultValue)
 		{
 			slider.setSliderStyle(juce::Slider::RotaryHorizontalVerticalDrag);
 			slider.setTextBoxStyle(juce::Slider::NoTextBox, false, 0, 0);
 			slider.setRotaryParameters(juce::MathConstants<float>::pi * 1.25f,
 				juce::MathConstants<float>::pi * 2.75f, true);
 			slider.getProperties().set("bipolar", isBipolar);
+			slider.setDoubleClickReturnValue(true, defaultValue);
 			addAndMakeVisible(slider);
 		};
 
-	setupKnob(matchSlider, false);
-	setupKnob(stereoMatchSlider, false);
-	setupKnob(tiltSlider, true);
-	setupKnob(outputSlider, true);
+	setupKnob(matchSlider, false, 75.0);
+	setupKnob(stereoMatchSlider, false, 50.0);
+	setupKnob(tiltSlider, true, 0.0);
+	setupKnob(outputSlider, true, 0.0);
 
 	matchAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(apvts, BalancerAudioProcessor::matchAmountId, matchSlider);
 	stereoMatchAttachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment>(apvts, BalancerAudioProcessor::stereoMatchId, stereoMatchSlider);
@@ -146,10 +149,11 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	autoGainStatusLabel.setFont(juce::FontOptions(10.0f, juce::Font::bold));
 	addAndMakeVisible(autoGainStatusLabel);
 
-	// Uppdatera textetiketter vid rattvridning
+	// Uppdatera textetiketter och glödringar vid rattvridning
 	matchSlider.onValueChange = [this]
 		{
 			matchValueLabel.setText(juce::String(juce::roundToInt(matchSlider.getValue())) + "%", juce::dontSendNotification);
+			repaint(mainArea); // Uppdatera de yttre ljusringarna runt MATCH
 		};
 	stereoMatchSlider.onValueChange = [this]
 		{
@@ -247,7 +251,8 @@ void BalancerAudioProcessorEditor::handleABClicked()
 		isStateA = true;
 	}
 
-	abButton.setButtonText(isStateA ? "A / b" : "a / B");
+	abButton.getProperties().set("isStateA", isStateA);
+	abButton.repaint();
 
 	// Uppdatera etiketter och bypass-status efter byte
 	matchSlider.onValueChange();
@@ -311,7 +316,9 @@ void BalancerAudioProcessorEditor::timerCallback()
 		repaint(learnButton.getBounds());
 	}
 
-	// Läs riktiga realtidsnivåer och Auto Gain-kompensation från BalancerEngine
+	// Läs riktiga realtidsnivåer (IN och OUT) samt Auto Gain-kompensation från BalancerEngine
+	inMeterLevelL = engine.getInputLevelL();
+	inMeterLevelR = engine.getInputLevelR();
 	meterLevelL = engine.getOutputLevelL();
 	meterLevelR = engine.getOutputLevelR();
 
@@ -334,13 +341,22 @@ void BalancerAudioProcessorEditor::paint(juce::Graphics& g)
 {
 	auto bounds = getLocalBounds().toFloat();
 
-	// 1. Huvudbakgrund med subtil radiell studio-vinjettering
-	juce::ColourGradient bgGrad(BalancerTheme::bgLight, bounds.getCentreX(), bounds.getCentreY() * 0.85f,
+	// 1. Huvudbakgrund i djup indigo med subtil vinjettering
+	juce::ColourGradient bgGrad(BalancerTheme::bgLight, bounds.getCentreX(), bounds.getCentreY() * 0.75f,
 		BalancerTheme::bgDark, 0.0f, 0.0f, true);
 	g.setGradientFill(bgGrad);
 	g.fillAll();
 
-	// Hjälpfunktion för att rita fasade metall-avdelare
+	// Subtil magenta-cyan toppglöd i bakgrunden
+	{
+		juce::ColourGradient topGlow(
+			BalancerTheme::purpleMid.withAlpha(0.14f), bounds.getCentreX() * 0.6f, 0.0f,
+			juce::Colours::transparentBlack, bounds.getCentreX(), 220.0f, false);
+		g.setGradientFill(topGlow);
+		g.fillRect(0, 0, getWidth(), 220);
+	}
+
+	// Hjälpfunktion för att rita fasade avdelare
 	auto drawDivider = [&g](int yPos, int width)
 		{
 			g.setColour(BalancerTheme::dividerDark);
@@ -354,32 +370,27 @@ void BalancerAudioProcessorEditor::paint(juce::Graphics& g)
 	drawDivider(mainArea.getBottom(), getWidth());
 	drawDivider(bottomArea.getBottom(), getWidth());
 
-	// --- HEADER: LOGOTYP & VÅGFORM ---
+	// --- HEADER: ALTERED SOUND / BALANCER (utan ikon) ---
 	{
-		auto logoZone = headerArea.withTrimmedLeft(18).withWidth(145);
-		float cx = (float)logoZone.getX() + 14.0f;
-		float cy = (float)logoZone.getCentreY();
-
-		// Vågformsikon
-		juce::Path wave;
-		wave.startNewSubPath(cx - 12.0f, cy);
-		wave.lineTo(cx - 8.0f, cy - 5.0f);
-		wave.lineTo(cx - 4.0f, cy + 9.0f);
-		wave.lineTo(cx, cy - 11.0f);
-		wave.lineTo(cx + 4.0f, cy + 7.0f);
-		wave.lineTo(cx + 8.0f, cy - 4.0f);
-		wave.lineTo(cx + 12.0f, cy);
-
-		g.setColour(isBypassed ? BalancerTheme::textMuted : BalancerTheme::cyanActive);
-		g.strokePath(wave, juce::PathStrokeType(1.7f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+		auto logoZone = headerArea.withTrimmedLeft(18).withWidth(155);
 
 		g.setColour(BalancerTheme::textSecondary);
 		g.setFont(juce::FontOptions(8.5f, juce::Font::bold));
-		g.drawText("RABB PRODUCTIONS", logoZone.getX() + 32, logoZone.getY() + 13, 120, 12, juce::Justification::left);
+		g.drawText("ALTERED SOUND", logoZone.getX(), logoZone.getY() + 13, 145, 12, juce::Justification::left);
 
-		g.setColour(BalancerTheme::textPrimary);
-		g.setFont(juce::FontOptions(14.5f, juce::Font::bold));
-		g.drawText("BALANCER", logoZone.getX() + 32, logoZone.getY() + 25, 120, 18, juce::Justification::left);
+		if (!isBypassed)
+		{
+			juce::ColourGradient titleGrad(
+				BalancerTheme::magentaActive, (float)logoZone.getX(), (float)logoZone.getY() + 24.0f,
+				BalancerTheme::cyanBright, (float)logoZone.getX(), (float)logoZone.getY() + 42.0f, false);
+			g.setGradientFill(titleGrad);
+		}
+		else
+		{
+			g.setColour(BalancerTheme::textMuted);
+		}
+		g.setFont(juce::FontOptions(15.5f, juce::Font::bold));
+		g.drawText("BALANCER", logoZone.getX(), logoZone.getY() + 24, 145, 19, juce::Justification::left);
 	}
 
 	// Nedsänkt spår runt TRACK / MASTER-pill
@@ -394,7 +405,7 @@ void BalancerAudioProcessorEditor::paint(juce::Graphics& g)
 	// --- SEKTION 1: REFERENCE PROFILE PANEL ---
 	{
 		auto box = profileBoxRect.toFloat();
-		g.setColour(juce::Colours::black.withAlpha(0.35f));
+		g.setColour(juce::Colours::black.withAlpha(0.42f));
 		g.fillRoundedRectangle(box.translated(0.0f, 3.0f), 8.0f);
 
 		g.setColour(BalancerTheme::panelRaised);
@@ -408,22 +419,76 @@ void BalancerAudioProcessorEditor::paint(juce::Graphics& g)
 		g.drawText("REFERENCE PROFILE", profileBoxRect.getX(), profileBoxRect.getY() + 7, profileBoxRect.getWidth(), 16, juce::Justification::centred);
 	}
 
-	// --- SEKTION 2: MATCH & STEREO MATCH TEXTER ---
+	// --- SEKTION 2: DYNAMISKA LJUSRINGAR RUNT MATCH + TEXTER ---
 	{
+		auto mb = matchSlider.getBounds().toFloat();
+		float cx = mb.getCentreX();
+		float cy = mb.getCentreY();
+		float matchNorm = isBypassed ? 0.0f : juce::jlimit(0.0f, 1.0f, (float)matchSlider.getValue() / 100.0f);
+
+		// Yttre koncentriska ljusringar (lyser upp starkare ju mer MATCH dras på)
+		float innerHaloR = mb.getWidth() * 0.54f;
+		float outerHaloR = mb.getWidth() * 0.66f;
+
+		// Vänster och höger båg-segment (Magenta till vänster, Cyan till höger)
+		if (!isBypassed && matchNorm > 0.02f)
+		{
+			juce::Path leftGlowArc, rightGlowArc;
+			leftGlowArc.addCentredArc(cx, cy, innerHaloR, innerHaloR, 0.0f,
+				juce::MathConstants<float>::pi * 1.18f, juce::MathConstants<float>::pi * 1.82f, true);
+			rightGlowArc.addCentredArc(cx, cy, innerHaloR, innerHaloR, 0.0f,
+				juce::MathConstants<float>::pi * 0.18f, juce::MathConstants<float>::pi * 0.82f, true);
+
+			g.setColour(BalancerTheme::magentaActive.withAlpha(0.32f * matchNorm));
+			g.strokePath(leftGlowArc, juce::PathStrokeType(9.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+			g.setColour(BalancerTheme::cyanActive.withAlpha(0.32f * matchNorm));
+			g.strokePath(rightGlowArc, juce::PathStrokeType(9.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+
+			// Skarpa lysande inre bågar
+			g.setColour(BalancerTheme::magentaActive.withAlpha(0.15f + 0.85f * matchNorm));
+			g.strokePath(leftGlowArc, juce::PathStrokeType(2.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+			g.setColour(BalancerTheme::cyanBright.withAlpha(0.15f + 0.85f * matchNorm));
+			g.strokePath(rightGlowArc, juce::PathStrokeType(2.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+		}
+
+		// Yttre tunna tekniska bågar + horisontella linjer
+		juce::Path outerLeftArc, outerRightArc;
+		outerLeftArc.addCentredArc(cx, cy, outerHaloR, outerHaloR, 0.0f,
+			juce::MathConstants<float>::pi * 1.24f, juce::MathConstants<float>::pi * 1.76f, true);
+		outerRightArc.addCentredArc(cx, cy, outerHaloR, outerHaloR, 0.0f,
+			juce::MathConstants<float>::pi * 0.24f, juce::MathConstants<float>::pi * 0.76f, true);
+
+		g.setColour(BalancerTheme::magentaActive.withAlpha(0.18f + 0.45f * matchNorm));
+		g.strokePath(outerLeftArc, juce::PathStrokeType(1.3f));
+		g.drawLine(24.0f, cy, cx - outerHaloR, cy, 1.1f);
+
+		g.setColour(BalancerTheme::cyanActive.withAlpha(0.18f + 0.45f * matchNorm));
+		g.strokePath(outerRightArc, juce::PathStrokeType(1.3f));
+		g.drawLine(cx + outerHaloR, cy, (float)getWidth() - 24.0f, cy, 1.1f);
+
 		// MATCH etiketter
-		auto mb = matchSlider.getBounds();
 		g.setColour(BalancerTheme::textSecondary);
 		g.setFont(juce::FontOptions(11.0f, juce::Font::bold));
-		g.drawText("0%", mb.getX() - 6, mb.getBottom() - 20, 36, 16, juce::Justification::centred);
-		g.drawText("100%", mb.getRight() - 30, mb.getBottom() - 20, 42, 16, juce::Justification::centred);
+		g.drawText("0%", (int)mb.getX() - 6, (int)mb.getBottom() - 20, 36, 16, juce::Justification::centred);
+		g.drawText("100%", (int)mb.getRight() - 30, (int)mb.getBottom() - 20, 42, 16, juce::Justification::centred);
 
-		g.setColour(BalancerTheme::textPrimary);
+		if (!isBypassed)
+		{
+			juce::ColourGradient matchTitleGrad(
+				BalancerTheme::magentaActive, (float)getWidth() * 0.40f, mb.getBottom() - 2.0f,
+				BalancerTheme::cyanBright, (float)getWidth() * 0.60f, mb.getBottom() + 18.0f, false);
+			g.setGradientFill(matchTitleGrad);
+		}
+		else
+		{
+			g.setColour(BalancerTheme::textMuted);
+		}
 		g.setFont(juce::FontOptions(18.0f, juce::Font::bold));
-		g.drawText("MATCH", 0, mb.getBottom() - 2, getWidth(), 22, juce::Justification::centred);
+		g.drawText("MATCH", 0, (int)mb.getBottom() - 2, getWidth(), 22, juce::Justification::centred);
 
-		g.setColour(BalancerTheme::textSecondary);
+		g.setColour(BalancerTheme::cyanBright.withAlpha(0.85f));
 		g.setFont(juce::FontOptions(9.5f, juce::Font::bold));
-		g.drawText("PROPORTIONAL MATCHING AMOUNT", 0, mb.getBottom() + 18, getWidth(), 14, juce::Justification::centred);
+		g.drawText("PROPORTIONAL MATCHING AMOUNT", 0, (int)mb.getBottom() + 18, getWidth(), 14, juce::Justification::centred);
 
 		// STEREO MATCH etiketter
 		auto sb = stereoMatchSlider.getBounds();
@@ -461,42 +526,65 @@ void BalancerAudioProcessorEditor::paint(juce::Graphics& g)
 		g.setFont(juce::FontOptions(9.5f, juce::Font::bold));
 		g.drawText("-12 dB", ob.getX() - 18, ob.getBottom() - 12, 38, 12, juce::Justification::centred);
 		g.drawText("+12 dB", ob.getRight() - 20, ob.getBottom() - 12, 38, 12, juce::Justification::centred);
+
+		// Diskreta IN / OUT-etiketter precis ovanför LED-stereomätarna
+		g.setFont(juce::FontOptions(7.5f, juce::Font::bold));
+		g.drawText("IN", meterLeftRect.getX() - 4, meterLeftRect.getY() - 12, meterLeftRect.getWidth() + 8, 10, juce::Justification::centred);
+		g.drawText("OUT", meterRightRect.getX() - 4, meterRightRect.getY() - 12, meterRightRect.getWidth() + 8, 10, juce::Justification::centred);
 	}
 
-	// --- STEREOMÄTARE RUNT OUTPUT ---
-	auto drawStereoMeter = [&g](juce::Rectangle<int> area, float levelL, float levelR)
+	// --- SEGMENTERADE LED-STEREOMÄTARE RUNT OUTPUT (Vänster = IN, Höger = OUT) ---
+	auto drawSegmentedStereoMeter = [&g](juce::Rectangle<int> area, float levelL, float levelR)
 		{
-			int barW = 4;
-			int gap = 3;
-			int totalW = barW * 2 + gap;
-			int startX = area.getCentreX() - totalW / 2;
+			const int barW = 4;
+			const int gap = 3;
+			const int totalW = barW * 2 + gap;
+			const int startX = area.getCentreX() - totalW / 2;
+			const int numSegments = 12;
+			const float segGap = 1.5f;
+			const float segH = ((float)area.getHeight() - segGap * (numSegments - 1)) / (float)numSegments;
 
 			float levels[2] = { levelL, levelR };
 			for (int ch = 0; ch < 2; ++ch)
 			{
-				juce::Rectangle<float> track((float)(startX + ch * (barW + gap)), (float)area.getY(), (float)barW, (float)area.getHeight());
-				g.setColour(BalancerTheme::panelRecessed);
-				g.fillRoundedRectangle(track, 2.0f);
+				float x = (float)(startX + ch * (barW + gap));
+				float val = juce::jlimit(0.0f, 1.0f, levels[ch]);
 
-				float h = track.getHeight() * juce::jlimit(0.0f, 1.0f, levels[ch]);
-				if (h > 1.0f)
+				for (int s = 0; s < numSegments; ++s)
 				{
-					auto fillRect = track.removeFromBottom(h);
-					juce::ColourGradient mGrad(BalancerTheme::meterGreen, fillRect.getX(), track.getBottom(),
-						BalancerTheme::meterYellow, fillRect.getX(), track.getY(), false);
-					g.setGradientFill(mGrad);
-					g.fillRoundedRectangle(fillRect, 2.0f);
+					// s = 0 är längst ner, s = numSegments - 1 är högst upp
+					float segProp = (float)(s + 1) / (float)numSegments;
+					float y = (float)area.getBottom() - (float)(s + 1) * segH - (float)s * segGap;
+					juce::Rectangle<float> segRect(x, y, (float)barW, segH);
+
+					bool isLit = val >= (segProp - (0.5f / (float)numSegments));
+					if (isLit)
+					{
+						juce::Colour segCol = BalancerTheme::meterGreen;
+						if (s >= numSegments - 3)
+							segCol = BalancerTheme::meterTop;
+						else if (s >= numSegments - 5)
+							segCol = BalancerTheme::meterYellow;
+
+						g.setColour(segCol);
+					}
+					else
+					{
+						g.setColour(BalancerTheme::panelRecessed);
+					}
+
+					g.fillRoundedRectangle(segRect, 1.0f);
 				}
 			}
 		};
 
-	drawStereoMeter(meterLeftRect, meterLevelL, meterLevelR);
-	drawStereoMeter(meterRightRect, meterLevelL * 0.96f, meterLevelR * 1.02f);
+	drawSegmentedStereoMeter(meterLeftRect, inMeterLevelL, inMeterLevelR);
+	drawSegmentedStereoMeter(meterRightRect, meterLevelL, meterLevelR);
 
 	// --- FOOTER ---
 	g.setColour(BalancerTheme::textMuted);
 	g.setFont(juce::FontOptions(9.5f, juce::Font::bold));
-	g.drawText("RABB PRODUCTIONS  //  BALANCER  //  v1.0.0", footerArea, juce::Justification::centred);
+	g.drawText("ALTERED SOUND  //  BALANCER  //  v1.0.0", footerArea, juce::Justification::centred);
 }
 
 void BalancerAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
@@ -504,7 +592,7 @@ void BalancerAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
 	// 1. Power-ikon ovanpå powerButton
 	{
 		auto pb = powerButton.getBounds().toFloat().reduced(7.5f);
-		g.setColour(isBypassed ? BalancerTheme::textMuted : BalancerTheme::cyanActive);
+		g.setColour(isBypassed ? BalancerTheme::textMuted : BalancerTheme::cyanBright);
 		juce::Path pArc;
 		pArc.addCentredArc(pb.getCentreX(), pb.getCentreY(), 5.5f, 5.5f, 0.0f,
 			0.55f, juce::MathConstants<float>::twoPi - 0.55f, true);
@@ -512,7 +600,21 @@ void BalancerAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
 		g.drawLine(pb.getCentreX(), pb.getCentreY() - 7.0f, pb.getCentreX(), pb.getCentreY() - 1.5f, 1.8f);
 	}
 
-	// 2. LEARN-knappens text & vågformsikon ovanpå learnButton
+	// 1b. A/B-text ovanpå delade abButton (vit aktiv bokstav, dämpad inaktiv)
+	{
+		auto abb = abButton.getBounds();
+		auto leftHalf = abb.withWidth(abb.getWidth() / 2);
+		auto rightHalf = abb.withTrimmedLeft(abb.getWidth() / 2);
+
+		g.setFont(juce::FontOptions(11.5f, juce::Font::bold));
+		g.setColour(isStateA ? BalancerTheme::textPrimary : BalancerTheme::textMuted);
+		g.drawText("A", leftHalf, juce::Justification::centred);
+
+		g.setColour(!isStateA ? BalancerTheme::textPrimary : BalancerTheme::textMuted);
+		g.drawText("B", rightHalf, juce::Justification::centred);
+	}
+
+	// 2. LEARN-knappens centrerade text + progress-bar under 5s-analys
 	{
 		auto lb = learnButton.getBounds();
 		g.setColour(BalancerTheme::textPrimary);
@@ -533,20 +635,24 @@ void BalancerAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
 			subTxt = "CLICK TO RE-ANALYZE";
 		}
 
-		g.drawText(mainTxt, lb.getX(), lb.getY() + 5, lb.getWidth() - 28, 18, juce::Justification::centred);
-		g.setColour(learnState == LearnState::Learned ? BalancerTheme::cyanActive : BalancerTheme::textSecondary);
+		g.drawText(mainTxt, lb.getX(), lb.getY() + 5, lb.getWidth(), 18, juce::Justification::centred);
+		g.setColour(learnState == LearnState::Learned ? BalancerTheme::cyanBright : BalancerTheme::textSecondary);
 		g.setFont(juce::FontOptions(9.5f, juce::Font::plain));
-		g.drawText(subTxt, lb.getX(), lb.getY() + 22, lb.getWidth() - 28, 14, juce::Justification::centred);
+		g.drawText(subTxt, lb.getX(), lb.getY() + 22, lb.getWidth(), 14, juce::Justification::centred);
 
-		float wx = (float)lb.getRight() - 26.0f;
-		float wy = (float)lb.getCentreY();
-		g.setColour(BalancerTheme::cyanActive);
-		for (int i = -3; i <= 3; ++i)
+		if (learnState == LearnState::Listening)
 		{
-			float amp = (learnState == LearnState::Listening)
-				? (4.0f + 6.0f * std::abs(std::sin(animPhase * 2.0f + (float)i)))
-				: (10.0f - std::abs((float)i) * 2.2f);
-			g.drawLine(wx + (float)i * 3.5f, wy - amp * 0.5f, wx + (float)i * 3.5f, wy + amp * 0.5f, 1.5f);
+			auto barArea = lb.toFloat().reduced(8.0f, 0.0f).removeFromBottom(4.5f).translated(0.0f, -2.5f);
+			g.setColour(BalancerTheme::panelRecessed.withAlpha(0.8f));
+			g.fillRoundedRectangle(barArea, 2.0f);
+
+			float clampedProg = juce::jlimit(0.02f, 1.0f, learnProgress);
+			auto fillRect = barArea.withWidth(barArea.getWidth() * clampedProg);
+			juce::ColourGradient progGrad(
+				BalancerTheme::magentaActive, barArea.getX(), barArea.getY(),
+				BalancerTheme::cyanBright, barArea.getRight(), barArea.getY(), false);
+			g.setGradientFill(progGrad);
+			g.fillRoundedRectangle(fillRect, 2.0f);
 		}
 	}
 }
@@ -588,7 +694,7 @@ void BalancerAudioProcessorEditor::resized()
 	matchSlider.setBounds((getWidth() - matchSize) / 2, mainArea.getY() + 18, matchSize, matchSize);
 	matchValueLabel.setBounds((getWidth() - 60) / 2, mainArea.getY() + 2, 60, 16);
 
-	// Sekundär huvudratt: STEREO MATCH (placerad centrerat under MATCH med mer luft)
+	// Sekundär huvudratt: STEREO MATCH (placerad centrerat under MATCH med luft)
 	int stereoSize = 66;
 	stereoMatchSlider.setBounds((getWidth() - stereoSize) / 2, matchSlider.getBottom() + 58, stereoSize, stereoSize);
 	stereoMatchValueLabel.setBounds((getWidth() - 60) / 2, stereoMatchSlider.getBottom() - 4, 60, 15);

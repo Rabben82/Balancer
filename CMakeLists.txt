@@ -10,10 +10,10 @@ add_subdirectory(
 )
 
 juce_add_plugin(Balancer
-    COMPANY_NAME "Rabb Productions"
-    BUNDLE_ID "com.rabbproductions.balancer"
+    COMPANY_NAME "Altered Sound"
+    BUNDLE_ID "com.alteredsound.balancer"
 
-    PLUGIN_MANUFACTURER_CODE Rabb
+    PLUGIN_MANUFACTURER_CODE AltS
     PLUGIN_CODE Blcr
 
     PRODUCT_NAME "Balancer"
