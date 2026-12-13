@@ -76,6 +76,11 @@ public:
 
 	const AudioAnalyzer& getAnalyzer() const noexcept { return audioAnalyzer; }
 
+	// Diagnostik för Stereo Match (atomiska snapshots från audio-tråden).
+	float getStereoLowCorrectionDb() const noexcept { return matchProcessor.getStereoLowCorrectionDb(); }
+	float getStereoHighCorrectionDb() const noexcept { return matchProcessor.getStereoHighCorrectionDb(); }
+	bool hasLearnedStereoProfile() const noexcept { return matchProcessor.hasLearnedStereoProfile(); }
+
 	// Mätare & Auto Gain-status till UI
 	float getInputLevelL() const noexcept { return gainProcessor.getInputLevelL(); }
 	float getInputLevelR() const noexcept { return gainProcessor.getInputLevelR(); }
