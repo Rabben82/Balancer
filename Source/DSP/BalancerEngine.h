@@ -69,6 +69,8 @@ public:
 	bool isLearning() const noexcept { return audioAnalyzer.isLearning(); }
 	bool hasLearnedProfile() const noexcept { return audioAnalyzer.hasLearnedProfile(); }
 	float getLearnProgress() const noexcept { return audioAnalyzer.getLearnProgress(); }
+	AudioAnalyzer::LearnResult getLearnResult() const noexcept { return audioAnalyzer.getLearnResult(); }
+	void clearLearnResult() noexcept { audioAnalyzer.clearLearnResult(); }
 
 	const AudioAnalyzer& getAnalyzer() const noexcept { return audioAnalyzer; }
 
