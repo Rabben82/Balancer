@@ -251,6 +251,24 @@ void BalancerAudioProcessorEditor::handleABClicked()
 		isStateA = true;
 	}
 
+	// APVTS återställer ValueTree-state, men dessa två val speglas även i
+	// processorns atomics. Synka dem så A och B får egna referensprofiler.
+	isMasterMode = static_cast<bool>(
+		apvts.state.getProperty(BalancerAudioProcessor::masterModeProp, false));
+	const int restoredProfileIndex = juce::jmax(0, static_cast<int>(
+		apvts.state.getProperty(BalancerAudioProcessor::profileIndexProp, 0)));
+
+	audioProcessor.setMasterMode(isMasterMode);
+	audioProcessor.setProfileIndex(restoredProfileIndex);
+
+	trackModeButton.setToggleState(!isMasterMode, juce::dontSendNotification);
+	masterModeButton.setToggleState(isMasterMode, juce::dontSendNotification);
+	updateProfileList();
+	const int lastProfileIndex = juce::jmax(0, profileComboBox.getNumItems() - 1);
+	profileComboBox.setSelectedItemIndex(
+		juce::jlimit(0, lastProfileIndex, restoredProfileIndex),
+		juce::dontSendNotification);
+
 	abButton.getProperties().set("isStateA", isStateA);
 	abButton.repaint();
 
