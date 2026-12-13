@@ -139,6 +139,7 @@ public:
             bandCosOmega[idx] = static_cast<float>(std::cos(omega));
             bandSinOmega[idx] = static_cast<float>(std::sin(omega));
             targetMidGainDb[idx] = smoothedMidGainDb[idx] = 0.0f;
+            targetSideGainDb[idx] = smoothedSideGainDb[idx] = 0.0f;
         }
 
         const auto makeOmega = [this](double frequency, float& cosine, float& sine)
@@ -149,27 +150,9 @@ public:
             sine = static_cast<float>(std::sin(omega));
         };
 
-        // Broad, overlapping shelves provide a stable and clearly audible
-        // low/high frequency width contour without cascading 32 narrow Side EQs.
-        makeOmega(280.0, sideLowCosOmega, sideLowSinOmega);
-        makeOmega(5200.0, sideHighCosOmega, sideHighSinOmega);
-
-        // Precompute the actual +1 dB shelf response at every analysis-band center.
-        // The fit below therefore accounts for the overlap between the two shelves.
-        Biquad unitLowShelf;
-        Biquad unitHighShelf;
-        unitLowShelf.setLowShelf(sideLowCosOmega, sideLowSinOmega, 0.707f, 1.0f);
-        unitHighShelf.setHighShelf(sideHighCosOmega, sideHighSinOmega, 0.707f, 1.0f);
-        for (int b = 0; b < numBands; ++b)
-        {
-            const auto idx = static_cast<size_t>(b);
-            const double safeFrequency = juce::jlimit(
-                10.0, sampleRate * 0.45, static_cast<double>(centerFreqs[idx]));
-            const double omega = 2.0 * juce::MathConstants<double>::pi *
-                safeFrequency / sampleRate;
-            lowShelfBasisDb[idx] = unitLowShelf.getMagnitudeDb(static_cast<float>(omega));
-            highShelfBasisDb[idx] = unitHighShelf.getMagnitudeDb(static_cast<float>(omega));
-        }
+        // Side matching uses the same 32 logarithmic analysis bands as Learn.
+        // This lets the processor reproduce the learned width contour instead of
+        // approximating it with only two broad shelves.
 
         // Analysis-only band-pass filters around 110 Hz and 8 kHz.
         float lowMonitorCos = 0.0f, lowMonitorSin = 0.0f;
@@ -194,9 +177,8 @@ public:
     {
         for (auto& filter : midFilters)
             filter.reset();
-
-        sideLowShelf.reset();
-        sideHighShelf.reset();
+        for (auto& filter : sideFilters)
+            filter.reset();
         lowBandInputMonitor.reset();
         lowBandOutputMonitor.reset();
         highBandInputMonitor.reset();
@@ -207,8 +189,8 @@ public:
         tiltHighSide.reset();
 
         smoothedMidGainDb.fill(0.0f);
-        smoothedSideLowGainDb = smoothedSideHighGainDb = 0.0f;
-        targetSideLowGainDb = targetSideHighGainDb = 0.0f;
+        targetSideGainDb.fill(0.0f);
+        smoothedSideGainDb.fill(0.0f);
         samplesUntilUpdate = 0;
         currentTiltDb = 0.0f;
         diagnosticMeasuredLowDeltaDb.store(0.0f, std::memory_order_relaxed);
@@ -237,18 +219,20 @@ public:
         const float matchScale = juce::jlimit(0.0f, 1.0f, matchAmountPct * 0.01f);
         const float stereoScale = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
 
-        // Least-squares fit of the complete learned width-difference curve
-        // to the actual low/high shelf response curves.
-        double sumLowLow = 0.0;
-        double sumLowHigh = 0.0;
-        double sumHighHigh = 0.0;
-        double sumLowTarget = 0.0;
-        double sumHighTarget = 0.0;
+        // Calculate an independent Side correction for every learned frequency band.
+        // The learned and target curves are both Side/Mid ratios, so absolute input
+        // level does not affect the stereo-width comparison.
+        std::array<float, numBands> rawSideCorrectionDb{};
+        float lowCorrectionSum = 0.0f;
+        float highCorrectionSum = 0.0f;
+        int lowCorrectionCount = 0;
+        int highCorrectionCount = 0;
 
         for (int b = 0; b < numBands; ++b)
         {
             const auto idx = static_cast<size_t>(b);
             float targetMid = 0.0f;
+            float sideCorrection = 0.0f;
 
             if (learnedProfile.isValid)
             {
@@ -259,8 +243,6 @@ public:
                     targetMid = juce::jlimit(-9.0f, 9.0f, tonalDifference * 0.75f) * matchScale;
                 }
 
-                // Compare the frequency-dependent Side/Mid ratio, not the
-                // absolute Side level. The common Mid normalization cancels out.
                 const float learnedWidthDb = juce::jlimit(
                     -120.0f, 6.0f, learnedProfile.sideDb[idx] - learnedProfile.midDb[idx]);
                 const float targetWidthDb = juce::jlimit(
@@ -268,49 +250,49 @@ public:
                 const float widthDifferenceDb = juce::jlimit(
                     -24.0f, 18.0f, targetWidthDb - learnedWidthDb);
 
-                // Do not boost an effectively absent Side signal: EQ cannot
-                // create genuine stereo information from a mono band.
-                // Reductions remain valid and can make an already-wide band narrower.
+                // A mono band has no Side information to amplify. Keep reductions,
+                // but never manufacture width by boosting a near-silent Side band.
                 constexpr float minimumSideForBoostDb = -75.0f;
                 const bool canBoostSide = learnedWidthDb > minimumSideForBoostDb;
-                const bool includeWidthCorrection = canBoostSide || widthDifferenceDb < 0.0f;
-
-                if (includeWidthCorrection)
-                {
-                    // Fit this band to both shelf response curves. This avoids
-                    // treating the two overlapping shelves as independent bands.
-                    const double lowBasis = lowShelfBasisDb[idx];
-                    const double highBasis = highShelfBasisDb[idx];
-                    sumLowLow += lowBasis * lowBasis;
-                    sumLowHigh += lowBasis * highBasis;
-                    sumHighHigh += highBasis * highBasis;
-                    sumLowTarget += lowBasis * widthDifferenceDb;
-                    sumHighTarget += highBasis * widthDifferenceDb;
-                }
+                if (canBoostSide || widthDifferenceDb < 0.0f)
+                    sideCorrection = juce::jlimit(-18.0f, 12.0f, widthDifferenceDb * 0.65f);
             }
 
             targetMidGainDb[idx] = targetMid;
+            rawSideCorrectionDb[idx] = sideCorrection;
         }
 
-        // Solve the 2x2 least-squares system:
-        // lowGain * lowShelfResponse + highGain * highShelfResponse ~= learned width delta.
-        const double determinant = sumLowLow * sumHighHigh - sumLowHigh * sumLowHigh;
-        double fittedLowGainDb = 0.0;
-        double fittedHighGainDb = 0.0;
-
-        if (determinant > 1.0e-9)
+        // A light three-band smoothing prevents abrupt changes between adjacent
+        // logarithmic bands while retaining deliberate low-mid width transitions.
+        for (int b = 0; b < numBands; ++b)
         {
-            fittedLowGainDb = (sumLowTarget * sumHighHigh - sumHighTarget * sumLowHigh) / determinant;
-            fittedHighGainDb = (sumHighTarget * sumLowLow - sumLowTarget * sumLowHigh) / determinant;
+            const int previous = juce::jmax(0, b - 1);
+            const int next = juce::jmin(numBands - 1, b + 1);
+            const float smoothedCorrection =
+                0.25f * rawSideCorrectionDb[static_cast<size_t>(previous)]
+                + 0.50f * rawSideCorrectionDb[static_cast<size_t>(b)]
+                + 0.25f * rawSideCorrectionDb[static_cast<size_t>(next)];
+
+            targetSideGainDb[static_cast<size_t>(b)] = smoothedCorrection * stereoScale;
+
+            if (b < numBands / 2)
+            {
+                lowCorrectionSum += targetSideGainDb[static_cast<size_t>(b)];
+                ++lowCorrectionCount;
+            }
+            else
+            {
+                highCorrectionSum += targetSideGainDb[static_cast<size_t>(b)];
+                ++highCorrectionCount;
+            }
         }
 
-        // Stereo Match controls the fitted correction independently of Match Amount.
-        targetSideLowGainDb = juce::jlimit(-18.0, 12.0, fittedLowGainDb) * stereoScale;
-        targetSideHighGainDb = juce::jlimit(-12.0, 12.0, fittedHighGainDb) * stereoScale;
-
-        // Atomic diagnostic snapshot for safe UI reads from the audio thread.
-        diagnosticLowCorrectionDb.store(targetSideLowGainDb, std::memory_order_relaxed);
-        diagnosticHighCorrectionDb.store(targetSideHighGainDb, std::memory_order_relaxed);
+        diagnosticLowCorrectionDb.store(
+            lowCorrectionCount > 0 ? lowCorrectionSum / static_cast<float>(lowCorrectionCount) : 0.0f,
+            std::memory_order_relaxed);
+        diagnosticHighCorrectionDb.store(
+            highCorrectionCount > 0 ? highCorrectionSum / static_cast<float>(highCorrectionCount) : 0.0f,
+            std::memory_order_relaxed);
         diagnosticLearnedProfileValid.store(learnedProfile.isValid, std::memory_order_relaxed);
 
         smoothedTiltDb.setTargetValue(juce::jlimit(-6.0f, 6.0f, tiltDb));
@@ -354,9 +336,9 @@ public:
                 lowBandInputPower += static_cast<double>(lowBandInput) * lowBandInput;
                 highBandInputPower += static_cast<double>(highBandInput) * highBandInput;
 
-                side = sideLowShelf.processSample(side);
+                for (auto& filter : sideFilters)
+                    side = filter.processSample(side);
                 sideAfterLowPower += static_cast<double>(side) * side;
-                side = sideHighShelf.processSample(side);
                 sideAfterHighPower += static_cast<double>(side) * side;
 
                 const float lowBandOutput = lowBandOutputMonitor.processSample(side);
@@ -443,25 +425,19 @@ private:
                                     bandQ, smoothedMidGainDb[idx]);
         }
 
-        if (immediate)
+        for (int b = 0; b < numBands; ++b)
         {
-            smoothedSideLowGainDb = targetSideLowGainDb;
-            smoothedSideHighGainDb = targetSideHighGainDb;
-        }
-        else
-        {
-            smoothedSideLowGainDb += coeffSmoothingAlpha *
-                (targetSideLowGainDb - smoothedSideLowGainDb);
-            smoothedSideHighGainDb += coeffSmoothingAlpha *
-                (targetSideHighGainDb - smoothedSideHighGainDb);
-        }
+            const auto idx = static_cast<size_t>(b);
+            if (immediate)
+                smoothedSideGainDb[idx] = targetSideGainDb[idx];
+            else
+                smoothedSideGainDb[idx] += coeffSmoothingAlpha *
+                    (targetSideGainDb[idx] - smoothedSideGainDb[idx]);
 
-        // Updating at 64-sample intervals keeps coefficient work bounded and
-        // avoids stale filters when a requested correction returns to zero.
-        sideLowShelf.setLowShelf(sideLowCosOmega, sideLowSinOmega, 0.707f,
-                                 smoothedSideLowGainDb);
-        sideHighShelf.setHighShelf(sideHighCosOmega, sideHighSinOmega, 0.707f,
-                                   smoothedSideHighGainDb);
+            // Side filters use the same centers/Q as the Mid matching bank.
+            sideFilters[idx].setPeak(
+                bandCosOmega[idx], bandSinOmega[idx], 3.6f, smoothedSideGainDb[idx]);
+        }
 
         currentTiltDb = immediate ? smoothedTiltDb.getTargetValue() : smoothedTiltDb.skip(64);
         const float halfTilt = currentTiltDb * 0.5f;
@@ -479,10 +455,8 @@ private:
     std::array<float, numBands> centerFreqs{};
     std::array<float, numBands> bandCosOmega{};
     std::array<float, numBands> bandSinOmega{};
-    std::array<float, numBands> lowShelfBasisDb{};
-    std::array<float, numBands> highShelfBasisDb{};
-    float sideLowCosOmega = 0.0f, sideLowSinOmega = 0.0f;
-    float sideHighCosOmega = 0.0f, sideHighSinOmega = 0.0f;
+    // Side correction is a per-band curve learned from the reference.
+
     float tiltLowCosOmega = 0.0f, tiltLowSinOmega = 0.0f;
     float tiltHighCosOmega = 0.0f, tiltHighSinOmega = 0.0f;
 
@@ -501,14 +475,11 @@ private:
 
     std::array<float, numBands> targetMidGainDb{};
     std::array<float, numBands> smoothedMidGainDb{};
-    float targetSideLowGainDb = 0.0f;
-    float targetSideHighGainDb = 0.0f;
-    float smoothedSideLowGainDb = 0.0f;
-    float smoothedSideHighGainDb = 0.0f;
+    std::array<float, numBands> targetSideGainDb{};
+    std::array<float, numBands> smoothedSideGainDb{};
 
     std::array<Biquad, numBands> midFilters;
-    Biquad sideLowShelf;
-    Biquad sideHighShelf;
+    std::array<Biquad, numBands> sideFilters;
     Biquad lowBandInputMonitor;
     Biquad lowBandOutputMonitor;
     Biquad highBandInputMonitor;
