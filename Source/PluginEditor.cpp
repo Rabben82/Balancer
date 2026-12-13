@@ -219,12 +219,15 @@ void BalancerAudioProcessorEditor::handleLearnClicked()
 		engine.stopLearn();
 		learnState = LearnState::Idle;
 		learnProgress = 0.0f;
+		learnFailureTicks = 0;
 	}
 	else
 	{
+		engine.clearLearnResult();
 		engine.startLearn();
 		learnState = LearnState::Listening;
 		learnProgress = 0.0f;
+		learnFailureTicks = 0;
 	}
 
 	learnButton.getProperties().set("isLearning", engine.isLearning());
@@ -287,7 +290,9 @@ void BalancerAudioProcessorEditor::timerCallback()
 
 	const auto& engine = audioProcessor.getEngine();
 
-	// Synka Learn-status och progress direkt från AudioAnalyzer i BalancerEngine
+	// Synka Learn-status. Misslyckad analys visas tydligt även om en äldre
+	// giltig profil finns kvar och fortsätter användas av DSP-motorn.
+	const auto learnResult = engine.getLearnResult();
 	if (engine.isLearning())
 	{
 		learnState = LearnState::Listening;
@@ -295,7 +300,25 @@ void BalancerAudioProcessorEditor::timerCallback()
 		learnButton.getProperties().set("isLearning", true);
 		repaint(learnButton.getBounds());
 	}
-	else if (engine.hasLearnedProfile())
+	else if (learnResult == AudioAnalyzer::LearnResult::FailedNoSignal)
+	{
+		if (learnState != LearnState::Failed)
+		{
+			learnState = LearnState::Failed;
+			learnFailureTicks = 90; // Visa felmeddelandet i cirka tre sekunder.
+			learnProgress = 0.0f;
+			learnButton.getProperties().set("isLearning", false);
+			repaint(learnButton.getBounds());
+		}
+		else if (--learnFailureTicks <= 0)
+		{
+			engine.clearLearnResult();
+			learnState = engine.hasLearnedProfile() ? LearnState::Learned : LearnState::Idle;
+			learnButton.getProperties().set("isLearning", false);
+			repaint(learnButton.getBounds());
+		}
+	}
+	else if (learnResult == AudioAnalyzer::LearnResult::Succeeded || engine.hasLearnedProfile())
 	{
 		if (learnState != LearnState::Learned)
 		{
@@ -631,9 +654,16 @@ void BalancerAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
 			mainTxt = "PROFILE MATCHED";
 			subTxt = "CLICK TO RE-ANALYZE";
 		}
+		else if (learnState == LearnState::Failed)
+		{
+			mainTxt = "NO USABLE SIGNAL";
+			subTxt = "PLAY AUDIO / CHECK INPUT LEVEL";
+		}
 
+		g.setColour(learnState == LearnState::Failed ? BalancerTheme::meterYellow : BalancerTheme::textPrimary);
 		g.drawText(mainTxt, lb.getX(), lb.getY() + 5, lb.getWidth(), 18, juce::Justification::centred);
-		g.setColour(learnState == LearnState::Learned ? BalancerTheme::cyanBright : BalancerTheme::textSecondary);
+		g.setColour(learnState == LearnState::Learned ? BalancerTheme::cyanBright
+			: (learnState == LearnState::Failed ? BalancerTheme::meterYellow : BalancerTheme::textSecondary));
 		g.setFont(juce::FontOptions(9.5f, juce::Font::plain));
 		g.drawText(subTxt, lb.getX(), lb.getY() + 22, lb.getWidth(), 14, juce::Justification::centred);
 
