@@ -138,6 +138,13 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 
 	setupValueLabel(matchValueLabel, BalancerTheme::textPrimary);
 	setupValueLabel(stereoMatchValueLabel, BalancerTheme::textSecondary);
+
+	stereoDiagnosticLabel.setJustificationType(juce::Justification::centred);
+	stereoDiagnosticLabel.setColour(juce::Label::textColourId, BalancerTheme::textMuted);
+	stereoDiagnosticLabel.setFont(juce::FontOptions(9.0f, juce::Font::bold));
+	addAndMakeVisible(stereoDiagnosticLabel);
+	stereoDiagnosticLabel.setText("LEARN: WAITING  |  LOW: -- dB  |  HIGH: -- dB",
+		juce::dontSendNotification);
 	setupValueLabel(tiltValueLabel, BalancerTheme::textPrimary);
 	setupValueLabel(outputValueLabel, BalancerTheme::textPrimary);
 
@@ -175,7 +182,7 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	tiltSlider.onValueChange();
 	outputSlider.onValueChange();
 
-	setSize(420, 665);
+	setSize(420, 685);
 	startTimerHz(30);
 }
 
@@ -342,6 +349,21 @@ void BalancerAudioProcessorEditor::timerCallback()
 		learnButton.getProperties().set("isLearning", false);
 		repaint(learnButton.getBounds());
 	}
+
+	// Visa de korrigeringar som Learn faktiskt beräknar för Stereo Match.
+	const bool hasStereoLearn = engine.hasLearnedStereoProfile();
+	const float lowCorrection = engine.getStereoLowCorrectionDb();
+	const float highCorrection = engine.getStereoHighCorrectionDb();
+	const auto signedDb = [](float value)
+	{
+		const auto prefix = value > 0.05f ? "+" : "";
+		return prefix + juce::String(value, 1) + " dB";
+	};
+	stereoDiagnosticLabel.setText(
+		juce::String(hasStereoLearn ? "LEARN: READY" : "LEARN: WAITING")
+		+ "  |  LOW: " + signedDb(lowCorrection)
+		+ "  |  HIGH: " + signedDb(highCorrection),
+		juce::dontSendNotification);
 
 	// Läs riktiga realtidsnivåer (IN och OUT) samt Auto Gain-kompensation från BalancerEngine
 	inMeterLevelL = engine.getInputLevelL();
@@ -697,7 +719,7 @@ void BalancerAudioProcessorEditor::resized()
 
 	headerArea = area.removeFromTop(54);
 	profileArea = area.removeFromTop(144);
-	mainArea = area.removeFromTop(308);
+	mainArea = area.removeFromTop(328);
 	bottomArea = area.removeFromTop(132);
 	footerArea = area;
 
@@ -732,6 +754,7 @@ void BalancerAudioProcessorEditor::resized()
 	int stereoSize = 66;
 	stereoMatchSlider.setBounds((getWidth() - stereoSize) / 2, matchSlider.getBottom() + 58, stereoSize, stereoSize);
 	stereoMatchValueLabel.setBounds((getWidth() - 60) / 2, stereoMatchSlider.getBottom() - 4, 60, 15);
+	stereoDiagnosticLabel.setBounds(12, stereoMatchSlider.getBottom() + 13, getWidth() - 24, 16);
 
 	// Nedre kontroller: TILT, AUTO GAIN, OUTPUT
 	int sideKnobSize = 72;
