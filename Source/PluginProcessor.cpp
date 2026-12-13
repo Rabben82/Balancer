@@ -160,11 +160,70 @@ void BalancerAudioProcessor::setProfileIndex(int index) noexcept
 	parameters.state.setProperty(profileIndexProp, safeIndex, nullptr);
 }
 
+void BalancerAudioProcessor::syncModeAndProfileFromState() noexcept
+{
+	masterMode.store(static_cast<bool>(parameters.state.getProperty(masterModeProp, false)),
+		std::memory_order_relaxed);
+	profileIndex.store(juce::jmax(0,
+		static_cast<int>(parameters.state.getProperty(profileIndexProp, 0))),
+		std::memory_order_relaxed);
+}
+
+void BalancerAudioProcessor::initializeABStates()
+{
+	if (abStatesInitialized)
+		return;
+
+	stateA = parameters.copyState();
+	stateB = stateA.createCopy();
+	activeStateA = true;
+	abStatesInitialized = true;
+}
+
+void BalancerAudioProcessor::switchABState()
+{
+	initializeABStates();
+
+	if (activeStateA)
+	{
+		stateA = parameters.copyState();
+		parameters.replaceState(stateB.createCopy());
+		activeStateA = false;
+	}
+	else
+	{
+		stateB = parameters.copyState();
+		parameters.replaceState(stateA.createCopy());
+		activeStateA = true;
+	}
+
+	syncModeAndProfileFromState();
+}
+
 void BalancerAudioProcessor::getStateInformation(
 	juce::MemoryBlock& destData)
 {
+	initializeABStates();
+
+	// Uppdatera snapshoten för det aktiva läget precis innan host-state sparas.
+	if (activeStateA)
+		stateA = parameters.copyState();
+	else
+		stateB = parameters.copyState();
+
 	const auto state = parameters.copyState();
 	std::unique_ptr<juce::XmlElement> xml(state.createXml());
+
+	// Spara båda A/B-lägena i pluginens host-state, inte i editorns livscykel.
+	auto* abXml = xml->createNewChildElement("AB_STATES");
+	abXml->setAttribute("version", 1);
+	abXml->setAttribute("active", activeStateA ? "A" : "B");
+
+	auto* stateAXml = abXml->createNewChildElement("STATE_A");
+	stateAXml->addChildElement(stateA.createXml().release());
+
+	auto* stateBXml = abXml->createNewChildElement("STATE_B");
+	stateBXml->addChildElement(stateB.createXml().release());
 
 	// Learn-profilen är plugin-data, inte en vanlig rattparameter.
 	// Spara både Mid och Side tillsammans med APVTS-state så DAW-projektet
@@ -229,22 +288,51 @@ void BalancerAudioProcessor::setStateInformation(
 			restoredProfile.isValid = isComplete;
 		}
 
-		// Läs XML till en ValueTree och ta bort vår privata profilnod innan
-		// trädet skickas till APVTS. Då behöver vi inte kopiera XmlElement.
+		// Läs in A/B-snapshots innan privata XML-noder tas bort från APVTS-state.
 		auto restoredState = juce::ValueTree::fromXml(*xml);
+		auto* abXml = xml->getChildByName("AB_STATES");
+		bool restoredABStates = false;
+
+		if (abXml != nullptr && abXml->getIntAttribute("version", 0) == 1)
+		{
+			auto readSnapshot = [&](const juce::String& nodeName) -> juce::ValueTree
+			{
+				auto* wrapper = abXml->getChildByName(nodeName);
+				auto* snapshotXml = wrapper != nullptr ? wrapper->getFirstChildElement() : nullptr;
+				if (snapshotXml == nullptr)
+					return {};
+
+				auto snapshot = juce::ValueTree::fromXml(*snapshotXml);
+				return snapshot.isValid() && snapshot.getType() == parameters.state.getType()
+					? snapshot : juce::ValueTree{};
+			};
+
+			stateA = readSnapshot("STATE_A");
+			stateB = readSnapshot("STATE_B");
+			restoredABStates = stateA.isValid() && stateB.isValid();
+			activeStateA = abXml->getStringAttribute("active", "A") != "B";
+		}
+
 		const auto profileNode = restoredState.getChildWithName("LEARNED_PROFILE");
 		if (profileNode.isValid())
 			restoredState.removeChild(profileNode, nullptr);
+		const auto abNode = restoredState.getChildWithName("AB_STATES");
+		if (abNode.isValid())
+			restoredState.removeChild(abNode, nullptr);
 
 		parameters.replaceState(restoredState);
 
-		// Återställ den sparade Learn-profilen till analysmotorn.
-		// Utan detta lästes profilen ur XML men användes aldrig av DSP-motorn.
-		engine.restoreLearnedProfile(restoredProfile);
+		// Äldre sessioner saknar A/B-data. Initiera då båda från det sparade läget.
+		if (!restoredABStates)
+		{
+			stateA = parameters.copyState();
+			stateB = stateA.createCopy();
+			activeStateA = true;
+		}
+		abStatesInitialized = true;
 
-		// ValueTree restore sker utanför processBlock; spegla UI-state till atomics.
-		masterMode.store(static_cast<bool>(parameters.state.getProperty(masterModeProp, false)), std::memory_order_relaxed);
-		profileIndex.store(juce::jmax(0, static_cast<int>(parameters.state.getProperty(profileIndexProp, 0))), std::memory_order_relaxed);
+		engine.restoreLearnedProfile(restoredProfile);
+		syncModeAndProfileFromState();
 	}
 }
 

@@ -45,6 +45,12 @@ public:
 
 	void setMasterMode(bool enabled) noexcept;
 	void setProfileIndex(int index) noexcept;
+
+	// A/B snapshots belong to the processor so the host can persist both states.
+	void initializeABStates();
+	void switchABState();
+	bool isStateAActive() const noexcept { return activeStateA; }
+
 	bool getMasterMode() const noexcept { return masterMode.load(std::memory_order_relaxed); }
 	int getProfileIndex() const noexcept { return profileIndex.load(std::memory_order_relaxed); }
 
@@ -65,6 +71,14 @@ private:
 
 	juce::AudioProcessorValueTreeState parameters;
 	BalancerEngine engine;
+
+	juce::ValueTree stateA;
+	juce::ValueTree stateB;
+	bool activeStateA = true;
+	bool abStatesInitialized = false;
+
+	void syncModeAndProfileFromState() noexcept;
+
 	std::atomic<bool> masterMode{ false };
 	std::atomic<int> profileIndex{ 0 };
 

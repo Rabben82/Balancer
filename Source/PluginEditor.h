@@ -65,8 +65,6 @@ private:
 	bool isMasterMode = false;
 	bool isBypassed = false;
 	bool isStateA = true;
-	juce::ValueTree storedStateA;
-	juce::ValueTree storedStateB;
 
 	enum class LearnState { Idle, Listening, Learned, Failed };
 	LearnState learnState = LearnState::Idle;

@@ -200,13 +200,15 @@ public:
 
                 if (includeWidthCorrection)
                 {
-                    if (b <= 10)
+                    // Align measurement regions with the actual shelf transitions:
+                    // low bands through 258 Hz and high bands from about 5 kHz.
+                    if (b <= 11)
                     {
                         lowWidthDifferenceSum += widthDifferenceDb;
                         ++lowWidthBandCount;
                     }
 
-                    if (b >= 21)
+                    if (b >= 25)
                     {
                         highWidthDifferenceSum += widthDifferenceDb;
                         ++highWidthBandCount;
@@ -224,8 +226,13 @@ public:
 
         // Learn now determines the low/high Side contour. Stereo Match scales
         // these corrections independently of Match Amount.
-        targetSideLowGainDb = juce::jlimit(-18.0f, 12.0f, lowWidthDifferenceDb) * stereoScale;
-        targetSideHighGainDb = juce::jlimit(-12.0f, 12.0f, highWidthDifferenceDb) * stereoScale;
+        // Translate the learned width difference into a useful shelf correction.
+        // The separate limits prevent extreme Side boosts/cuts.
+        constexpr float widthCorrectionScale = 1.35f;
+        targetSideLowGainDb = juce::jlimit(-18.0f, 12.0f,
+            lowWidthDifferenceDb * widthCorrectionScale) * stereoScale;
+        targetSideHighGainDb = juce::jlimit(-12.0f, 12.0f,
+            highWidthDifferenceDb * widthCorrectionScale) * stereoScale;
 
         smoothedTiltDb.setTargetValue(juce::jlimit(-6.0f, 6.0f, tiltDb));
 

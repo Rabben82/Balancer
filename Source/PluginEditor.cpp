@@ -8,13 +8,13 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 
 	auto& apvts = audioProcessor.getParameters();
 
-	// Läs in sparat Track/Master-läge och vald profil från APVTS state
+	// Läs in sparat Track/Master-läge och vald profil från APVTS state.
 	isMasterMode = (bool)apvts.state.getProperty(BalancerAudioProcessor::masterModeProp, false);
 	const int savedProfileIndex = (int)apvts.state.getProperty(BalancerAudioProcessor::profileIndexProp, 0);
 
-	// Spara initialt A/B-state
-	storedStateA = apvts.copyState();
-	storedStateB = apvts.copyState();
+	// A/B-state ägs av processorn och återställs från DAW-sessionens plugin-state.
+	audioProcessor.initializeABStates();
+	isStateA = audioProcessor.isStateAActive();
 
 	// --- HEADER: TRACK / MASTER ---
 	trackModeButton.setClickingTogglesState(false);
@@ -60,7 +60,7 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	abButton.setToggleState(true, juce::dontSendNotification);
 	abButton.setButtonText(""); // Texten ritas skarpt med aktiv halva i paintOverChildren
 	abButton.getProperties().set("isABButton", true);
-	abButton.getProperties().set("isStateA", true);
+	abButton.getProperties().set("isStateA", isStateA);
 	abButton.onClick = [this] { handleABClicked(); };
 	addAndMakeVisible(abButton);
 
@@ -236,23 +236,12 @@ void BalancerAudioProcessorEditor::handleLearnClicked()
 
 void BalancerAudioProcessorEditor::handleABClicked()
 {
+	audioProcessor.switchABState();
+	isStateA = audioProcessor.isStateAActive();
+
 	auto& apvts = audioProcessor.getParameters();
 
-	if (isStateA)
-	{
-		storedStateA = apvts.copyState();
-		apvts.replaceState(storedStateB);
-		isStateA = false;
-	}
-	else
-	{
-		storedStateB = apvts.copyState();
-		apvts.replaceState(storedStateA);
-		isStateA = true;
-	}
-
-	// APVTS återställer ValueTree-state, men dessa två val speglas även i
-	// processorns atomics. Synka dem så A och B får egna referensprofiler.
+	// APVTS återställer ValueTree-state, och processorn synkar mode/profile-atomics.
 	isMasterMode = static_cast<bool>(
 		apvts.state.getProperty(BalancerAudioProcessor::masterModeProp, false));
 	const int restoredProfileIndex = juce::jmax(0, static_cast<int>(
