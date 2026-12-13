@@ -241,13 +241,13 @@ void BalancerAudioProcessorEditor::handleABClicked()
 	if (isStateA)
 	{
 		storedStateA = apvts.copyState();
-		apvts.replaceState(storedStateB);
+		apvts.replaceState(storedStateB.createCopy());
 		isStateA = false;
 	}
 	else
 	{
 		storedStateB = apvts.copyState();
-		apvts.replaceState(storedStateA);
+		apvts.replaceState(storedStateA.createCopy());
 		isStateA = true;
 	}
 
