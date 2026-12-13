@@ -49,6 +49,7 @@ private:
 	// Värdeetiketter
 	juce::Label matchValueLabel;
 	juce::Label stereoMatchValueLabel;
+	juce::Label stereoDiagnosticLabel;
 	juce::Label tiltValueLabel;
 	juce::Label outputValueLabel;
 	juce::Label autoGainStatusLabel;
