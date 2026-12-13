@@ -43,7 +43,9 @@ public:
 		state.store(static_cast<int>(State::Idle), std::memory_order_relaxed);
 		progress.store(0.0f, std::memory_order_relaxed);
 		startRequested.store(false, std::memory_order_relaxed);
-		profileReady.store(false, std::memory_order_relaxed);
+		// Reset only transient analysis state. A completed Learn profile belongs
+		// to the plugin instance and must survive host deactivate/activate cycles.
+		// profileReady and completedProfile are intentionally preserved here.
 		learnResult.store(static_cast<int>(LearnResult::Idle), std::memory_order_relaxed);
 
 		ringMid.fill(0.0f);
