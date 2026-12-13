@@ -28,13 +28,10 @@ private:
 			return output;
 		}
 
-		void setPeak(double sampleRate, float frequency, float q, float gainDb) noexcept
+		void setPeak(float cosine, float sine, float q, float gainDb) noexcept
 		{
 			const double a = std::pow(10.0, static_cast<double>(gainDb) / 40.0);
-			const double omega = 2.0 * juce::MathConstants<double>::pi
-				* static_cast<double>(frequency) / sampleRate;
-			const double cosine = std::cos(omega);
-			const double alpha = std::sin(omega) / (2.0 * static_cast<double>(q));
+			const double alpha = static_cast<double>(sine) / (2.0 * static_cast<double>(q));
 
 			setNormalized(
 				1.0 + alpha * a,
@@ -45,13 +42,9 @@ private:
 				1.0 - alpha / a);
 		}
 
-		void setLowShelf(double sampleRate, float frequency, float slope, float gainDb) noexcept
+		void setLowShelf(float cosine, float sine, float slope, float gainDb) noexcept
 		{
 			const double a = std::pow(10.0, static_cast<double>(gainDb) / 40.0);
-			const double omega = 2.0 * juce::MathConstants<double>::pi
-				* static_cast<double>(frequency) / sampleRate;
-			const double cosine = std::cos(omega);
-			const double sine = std::sin(omega);
 			const double alpha = 0.5 * sine * std::sqrt(
 				(a + 1.0 / a) * (1.0 / static_cast<double>(slope) - 1.0) + 2.0);
 			const double beta = 2.0 * std::sqrt(a) * alpha;
@@ -65,13 +58,9 @@ private:
 				(a + 1.0) + (a - 1.0) * cosine - beta);
 		}
 
-		void setHighShelf(double sampleRate, float frequency, float slope, float gainDb) noexcept
+		void setHighShelf(float cosine, float sine, float slope, float gainDb) noexcept
 		{
 			const double a = std::pow(10.0, static_cast<double>(gainDb) / 40.0);
-			const double omega = 2.0 * juce::MathConstants<double>::pi
-				* static_cast<double>(frequency) / sampleRate;
-			const double cosine = std::cos(omega);
-			const double sine = std::sin(omega);
 			const double alpha = 0.5 * sine * std::sqrt(
 				(a + 1.0 / a) * (1.0 / static_cast<double>(slope) - 1.0) + 2.0);
 			const double beta = 2.0 * std::sqrt(a) * alpha;
@@ -121,11 +110,22 @@ public:
 		for (int b = 0; b < numBands; ++b)
 		{
 			centerFreqs[static_cast<size_t>(b)] = AudioAnalyzer::getBandCenterFrequency(b);
+			const float safeFreq = juce::jlimit(10.0f, static_cast<float>(sampleRate * 0.45), centerFreqs[static_cast<size_t>(b)]);
+			const double omega = 2.0 * juce::MathConstants<double>::pi * static_cast<double>(safeFreq) / sampleRate;
+			bandCosOmega[static_cast<size_t>(b)] = static_cast<float>(std::cos(omega));
+			bandSinOmega[static_cast<size_t>(b)] = static_cast<float>(std::sin(omega));
 			smoothedMidGainDb[static_cast<size_t>(b)] = 0.0f;
 			smoothedSideGainDb[static_cast<size_t>(b)] = 0.0f;
 			targetMidGainDb[static_cast<size_t>(b)] = 0.0f;
 			targetSideGainDb[static_cast<size_t>(b)] = 0.0f;
 		}
+
+		const double lowTiltOmega = 2.0 * juce::MathConstants<double>::pi * juce::jmin(650.0, sampleRate * 0.45) / sampleRate;
+		const double highTiltOmega = 2.0 * juce::MathConstants<double>::pi * juce::jmin(1500.0, sampleRate * 0.45) / sampleRate;
+		tiltLowCosOmega = static_cast<float>(std::cos(lowTiltOmega));
+		tiltLowSinOmega = static_cast<float>(std::sin(lowTiltOmega));
+		tiltHighCosOmega = static_cast<float>(std::cos(highTiltOmega));
+		tiltHighSinOmega = static_cast<float>(std::sin(highTiltOmega));
 
 		smoothedTiltDb.reset(sampleRate, 0.025);
 		smoothedTiltDb.setCurrentAndTargetValue(0.0f);
@@ -260,20 +260,20 @@ private:
 				centerFreqs[idx]);
 
 			if (std::abs(smoothedMidGainDb[idx]) > 0.02f)
-				midFilters[idx].setPeak(sampleRate, freq, bandQ, smoothedMidGainDb[idx]);
+				midFilters[idx].setPeak(bandCosOmega[idx], bandSinOmega[idx], bandQ, smoothedMidGainDb[idx]);
 
 			if (std::abs(smoothedSideGainDb[idx]) > 0.02f)
-				sideFilters[idx].setPeak(sampleRate, freq, bandQ, smoothedSideGainDb[idx]);
+				sideFilters[idx].setPeak(bandCosOmega[idx], bandSinOmega[idx], bandQ, smoothedSideGainDb[idx]);
 		}
 
 		currentTiltDb = immediate ? smoothedTiltDb.getTargetValue() : smoothedTiltDb.skip(64);
 		if (std::abs(currentTiltDb) > 0.02f)
 		{
 			const float halfTilt = currentTiltDb * 0.5f;
-			tiltLowMid.setLowShelf(sampleRate, 650.0f, 0.707f, -halfTilt);
-			tiltHighMid.setHighShelf(sampleRate, 1500.0f, 0.707f, halfTilt);
-			tiltLowSide.setLowShelf(sampleRate, 650.0f, 0.707f, -halfTilt);
-			tiltHighSide.setHighShelf(sampleRate, 1500.0f, 0.707f, halfTilt);
+			tiltLowMid.setLowShelf(tiltLowCosOmega, tiltLowSinOmega, 0.707f, -halfTilt);
+			tiltHighMid.setHighShelf(tiltHighCosOmega, tiltHighSinOmega, 0.707f, halfTilt);
+			tiltLowSide.setLowShelf(tiltLowCosOmega, tiltLowSinOmega, 0.707f, -halfTilt);
+			tiltHighSide.setHighShelf(tiltHighCosOmega, tiltHighSinOmega, 0.707f, halfTilt);
 		}
 	}
 
@@ -283,6 +283,12 @@ private:
 	float currentTiltDb = 0.0f;
 
 	std::array<float, numBands> centerFreqs{};
+	std::array<float, numBands> bandCosOmega{};
+	std::array<float, numBands> bandSinOmega{};
+	float tiltLowCosOmega = 0.0f;
+	float tiltLowSinOmega = 0.0f;
+	float tiltHighCosOmega = 0.0f;
+	float tiltHighSinOmega = 0.0f;
 	std::array<float, numBands> targetMidGainDb{};
 	std::array<float, numBands> targetSideGainDb{};
 	std::array<float, numBands> smoothedMidGainDb{};
