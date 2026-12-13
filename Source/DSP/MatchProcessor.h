@@ -230,10 +230,12 @@ public:
         const float highAverage = highBandCount > 0
             ? static_cast<float>(highDifferenceSum / highBandCount) : 0.0f;
 
-        // Two broad Side shelves are the first stable frequency-dependent stage:
-        // low frequencies and high frequencies are matched independently.
-        targetSideLowGainDb = juce::jlimit(-9.0f, 9.0f, lowAverage * 0.70f) * stereoScale;
-        targetSideHighGainDb = juce::jlimit(-9.0f, 9.0f, highAverage * 0.70f) * stereoScale;
+        // TEMPORARY DIAGNOSTIC: bypass Learn/profile calculations and drive
+        // both Side shelves directly from Stereo Match. This isolates the
+        // shelf filters and confirms whether they affect the stereo signal.
+        // 0% = 0 dB; 100% = +6 dB on Side through the two shelf filters.
+        targetSideLowGainDb = 6.0f * stereoScale;
+        targetSideHighGainDb = 6.0f * stereoScale;
 
         smoothedTiltDb.setTargetValue(juce::jlimit(-6.0f, 6.0f, tiltDb));
 
