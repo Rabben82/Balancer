@@ -167,7 +167,8 @@ public:
 			return;
 
 		const float matchScale = juce::jlimit(0.0f, 1.0f, matchAmountPct * 0.01f);
-		const float stereoScale = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f) * matchScale;
+		// Diagnostik: Stereo Match ska vara helt frikopplad från Match Amount.
+		const float stereoScale = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
 
 		for (int b = 0; b < numBands; ++b)
 		{
@@ -240,8 +241,8 @@ public:
 
 			if (right != nullptr)
 			{
-				// DIAGNOSTIK: Stereo Match 100 % ger +6 dB på Side.
-				// Detta är avsiktligt inte slutlig matchningslogik.
+				// DIAGNOSTIK: Stereo Match 100 % ger +6 dB på Side,
+				// oberoende av Learn och Match Amount.
 				const float diagnosticSideGainDb = 6.0f * stereoScale;
 				side *= juce::Decibels::decibelsToGain(diagnosticSideGainDb);
 
