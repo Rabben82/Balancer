@@ -184,6 +184,8 @@ public:
         diagnosticHasSideSignal.store(false, std::memory_order_relaxed);
         diagnosticLowBandDeltaDb.store(0.0f, std::memory_order_relaxed);
         diagnosticHighBandDeltaDb.store(0.0f, std::memory_order_relaxed);
+        smoothedLowBandRatio = 1.0f;
+        smoothedHighBandRatio = 1.0f;
         diagnosticHasLowBandSignal.store(false, std::memory_order_relaxed);
         diagnosticHasHighBandSignal.store(false, std::memory_order_relaxed);
     }
@@ -353,7 +355,8 @@ public:
         if (right != nullptr && lowBandInputPower > 1.0e-12)
         {
             const double ratio = juce::jmax(1.0e-12, lowBandOutputPower) / lowBandInputPower;
-            const float deltaDb = static_cast<float>(10.0 * std::log10(ratio));
+            smoothedLowBandRatio += 0.12f * (static_cast<float>(ratio) - smoothedLowBandRatio);
+            const float deltaDb = 10.0f * std::log10(juce::jmax(1.0e-12f, smoothedLowBandRatio));
             diagnosticLowBandDeltaDb.store(juce::jlimit(-60.0f, 24.0f, deltaDb), std::memory_order_relaxed);
             diagnosticHasLowBandSignal.store(true, std::memory_order_relaxed);
         }
@@ -362,7 +365,8 @@ public:
         if (right != nullptr && highBandInputPower > 1.0e-12)
         {
             const double ratio = juce::jmax(1.0e-12, highBandOutputPower) / highBandInputPower;
-            const float deltaDb = static_cast<float>(10.0 * std::log10(ratio));
+            smoothedHighBandRatio += 0.12f * (static_cast<float>(ratio) - smoothedHighBandRatio);
+            const float deltaDb = 10.0f * std::log10(juce::jmax(1.0e-12f, smoothedHighBandRatio));
             diagnosticHighBandDeltaDb.store(juce::jlimit(-60.0f, 24.0f, deltaDb), std::memory_order_relaxed);
             diagnosticHasHighBandSignal.store(true, std::memory_order_relaxed);
         }
@@ -458,6 +462,8 @@ private:
     std::atomic<float> diagnosticHighBandDeltaDb{ 0.0f };
     std::atomic<bool> diagnosticHasLowBandSignal{ false };
     std::atomic<bool> diagnosticHasHighBandSignal{ false };
+    float smoothedLowBandRatio = 1.0f;
+    float smoothedHighBandRatio = 1.0f;
 
     std::array<float, numBands> targetMidGainDb{};
     std::array<float, numBands> smoothedMidGainDb{};
