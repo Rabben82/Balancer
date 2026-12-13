@@ -180,6 +180,58 @@ public:
 		return completedProfile;
 	}
 
+	// Snapshot used by host-state serialization. Atomic values avoid racing
+	// the audio thread if the host requests a save as Learn finishes.
+	SpectralProfile getLearnedProfileForState() const noexcept
+	{
+		SpectralProfile snapshot;
+		if (!profileReady.load(std::memory_order_acquire))
+			return snapshot;
+
+		for (;;)
+		{
+			const auto versionBefore = persistedVersion.load(std::memory_order_acquire);
+			if ((versionBefore & 1u) != 0u)
+				continue;
+
+			for (int b = 0; b < numBands; ++b)
+			{
+				const auto index = static_cast<size_t>(b);
+				snapshot.midDb[index] = persistedMidDb[index].load(std::memory_order_relaxed);
+				snapshot.sideDb[index] = persistedSideDb[index].load(std::memory_order_relaxed);
+			}
+
+			const auto versionAfter = persistedVersion.load(std::memory_order_acquire);
+			if (versionBefore == versionAfter)
+				break;
+		}
+		snapshot.isValid = true;
+		return snapshot;
+	}
+
+	void restoreLearnedProfile(const SpectralProfile& profile) noexcept
+	{
+		if (!profile.isValid)
+		{
+			profileReady.store(false, std::memory_order_release);
+			return;
+		}
+
+		completedProfile = profile;
+		persistedVersion.fetch_add(1u, std::memory_order_acq_rel);
+		for (int b = 0; b < numBands; ++b)
+		{
+			const auto index = static_cast<size_t>(b);
+			persistedMidDb[index].store(profile.midDb[index], std::memory_order_relaxed);
+			persistedSideDb[index].store(profile.sideDb[index], std::memory_order_relaxed);
+		}
+		persistedVersion.fetch_add(1u, std::memory_order_release);
+		profileReady.store(true, std::memory_order_release);
+		learnResult.store(static_cast<int>(LearnResult::Succeeded), std::memory_order_release);
+		state.store(static_cast<int>(State::Learned), std::memory_order_release);
+		progress.store(1.0f, std::memory_order_relaxed);
+	}
+
 	static float getBandCenterFrequency(int bandIndex) noexcept
 	{
 		// ISO-liknande logaritmisk fördelning från 25 Hz till 18 kHz över 32 band
@@ -328,6 +380,14 @@ private:
 		if (result.isValid)
 		{
 			completedProfile = result;
+			persistedVersion.fetch_add(1u, std::memory_order_acq_rel);
+			for (int b = 0; b < numBands; ++b)
+			{
+				const auto index = static_cast<size_t>(b);
+				persistedMidDb[index].store(result.midDb[index], std::memory_order_relaxed);
+				persistedSideDb[index].store(result.sideDb[index], std::memory_order_relaxed);
+			}
+			persistedVersion.fetch_add(1u, std::memory_order_release);
 			profileReady.store(true, std::memory_order_release);
 			learnResult.store(static_cast<int>(LearnResult::Succeeded), std::memory_order_release);
 		}
@@ -369,5 +429,8 @@ private:
 	std::atomic<bool>  startRequested{ false };
 	std::atomic<float> progress{ 0.0f };
 	std::atomic<bool>  profileReady{ false };
+	std::array<std::atomic<float>, numBands> persistedMidDb{};
+	std::array<std::atomic<float>, numBands> persistedSideDb{};
+	std::atomic<unsigned int> persistedVersion{ 0u };
 	std::atomic<int>   learnResult{ static_cast<int>(LearnResult::Idle) };
 };
