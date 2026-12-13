@@ -185,7 +185,7 @@ public:
                 // Compare the frequency-dependent Side/Mid ratio, not the
                 // absolute Side level. The common Mid normalization cancels out.
                 const float learnedWidthDb = juce::jlimit(
-                    -60.0f, 6.0f, learnedProfile.sideDb[idx] - learnedProfile.midDb[idx]);
+                    -120.0f, 6.0f, learnedProfile.sideDb[idx] - learnedProfile.midDb[idx]);
                 const float targetWidthDb = juce::jlimit(
                     -36.0f, 6.0f, targetProfile.targetSideDb[idx] - targetProfile.targetMidDb[idx]);
                 const float widthDifferenceDb = juce::jlimit(
