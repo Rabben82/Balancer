@@ -295,11 +295,6 @@ public:
             std::memory_order_relaxed);
         diagnosticLearnedProfileValid.store(learnedProfile.isValid, std::memory_order_relaxed);
 
-        // Atomic diagnostic snapshot for safe UI reads from the audio thread.
-        diagnosticLowCorrectionDb.store(targetSideLowGainDb, std::memory_order_relaxed);
-        diagnosticHighCorrectionDb.store(targetSideHighGainDb, std::memory_order_relaxed);
-        diagnosticLearnedProfileValid.store(learnedProfile.isValid, std::memory_order_relaxed);
-
         smoothedTiltDb.setTargetValue(juce::jlimit(-6.0f, 6.0f, tiltDb));
 
         float* left = buffer.getWritePointer(0);
