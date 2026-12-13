@@ -359,7 +359,6 @@ void BalancerAudioProcessorEditor::timerCallback()
 		const auto prefix = value > 0.05f ? "+" : "";
 		return prefix + juce::String(value, 1) + " dB";
 	};
-	const bool hasSideSignal = engine.hasMeasurableSideSignal();
 	const float measuredLowDelta = engine.getMeasuredLowBandDeltaDb();
 	const float measuredHighDelta = engine.getMeasuredHighBandDeltaDb();
 	const bool hasMeasuredLowBand = engine.hasMeasuredLowBandSignal();
