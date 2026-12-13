@@ -163,11 +163,6 @@ public:
         const float matchScale = juce::jlimit(0.0f, 1.0f, matchAmountPct * 0.01f);
         const float stereoScale = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
 
-        double lowDifferenceSum = 0.0;
-        double highDifferenceSum = 0.0;
-        int lowBandCount = 0;
-        int highBandCount = 0;
-
         for (int b = 0; b < numBands; ++b)
         {
             const auto idx = static_cast<size_t>(b);
@@ -182,59 +177,17 @@ public:
                     targetMid = juce::jlimit(-9.0f, 9.0f, tonalDifference * 0.75f) * matchScale;
                 }
 
-                const float learnedWidth = juce::jlimit(
-                    -60.0f, 6.0f, learnedProfile.sideDb[idx] - learnedProfile.midDb[idx]);
-                const float targetWidth = juce::jlimit(
-                    -36.0f, 6.0f, targetProfile.targetSideDb[idx] - targetProfile.targetMidDb[idx]);
-                const float widthDifference = targetWidth - learnedWidth;
-
-                // If Side is effectively absent, do not manufacture gain from numerical noise.
-                // Negative corrections remain allowed: they can always reduce existing Side.
-                constexpr float minimumRelativeSideForBoostDb = -75.0f;
-                const bool sideCanBeBoosted = learnedWidth > minimumRelativeSideForBoostDb;
-
-                if (sideCanBeBoosted)
-                {
-                    if (b <= 10)
-                    {
-                        lowDifferenceSum += widthDifference;
-                        ++lowBandCount;
-                    }
-                    if (b >= 21)
-                    {
-                        highDifferenceSum += widthDifference;
-                        ++highBandCount;
-                    }
-                }
-                else
-                {
-                    // A very narrow/mono band may still be narrowed, never boosted.
-                    if (b <= 10 && widthDifference < 0.0f)
-                    {
-                        lowDifferenceSum += widthDifference;
-                        ++lowBandCount;
-                    }
-                    if (b >= 21 && widthDifference < 0.0f)
-                    {
-                        highDifferenceSum += widthDifference;
-                        ++highBandCount;
-                    }
-                }
             }
 
             targetMidGainDb[idx] = targetMid;
         }
 
-        const float lowAverage = lowBandCount > 0
-            ? static_cast<float>(lowDifferenceSum / lowBandCount) : 0.0f;
-        const float highAverage = highBandCount > 0
-            ? static_cast<float>(highDifferenceSum / highBandCount) : 0.0f;
-
-        // TEMPORARY DIAGNOSTIC: bypass Learn/profile calculations and drive
-        // both Side shelves directly from Stereo Match. This isolates the
-        // shelf filters and confirms whether they affect the stereo signal.
-        // 0% = 0 dB; 100% = +6 dB on Side through the two shelf filters.
-        targetSideLowGainDb = 6.0f * stereoScale;
+        // TEMPORARY DIAGNOSTIC: test the low and high Side shelves independently.
+        // At 100%, strongly narrow the bass (-18 dB Side below 280 Hz) while
+        // widening the upper range (+6 dB Side above 5.2 kHz).
+        // At 50%, apply half of each correction in dB; at 0%, leave Side unchanged.
+        // Learn/profile calculations are deliberately bypassed in this test.
+        targetSideLowGainDb = -18.0f * stereoScale;
         targetSideHighGainDb = 6.0f * stereoScale;
 
         smoothedTiltDb.setTargetValue(juce::jlimit(-6.0f, 6.0f, tiltDb));
