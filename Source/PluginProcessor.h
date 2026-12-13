@@ -1,6 +1,7 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include <atomic>
 #include "DSP/BalancerEngine.h"
 
 class BalancerAudioProcessor : public juce::AudioProcessor
