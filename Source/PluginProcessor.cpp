@@ -217,7 +217,7 @@ void BalancerAudioProcessor::setStateInformation(
 
 				const double midValue = profileXml->getDoubleAttribute(midName);
 				const double sideValue = profileXml->getDoubleAttribute(sideName);
-				if (!juce::isFinite(midValue) || !juce::isFinite(sideValue))
+				if (!std::isfinite(midValue) || !std::isfinite(sideValue))
 				{
 					isComplete = false;
 					break;
