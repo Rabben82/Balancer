@@ -178,10 +178,23 @@ public:
 			if (learnedProfile.isValid && matchScale > 0.0001f)
 			{
 				const float rawDiffM = targetProfile.targetMidDb[idx] - learnedProfile.midDb[idx];
-				const float rawDiffS = targetProfile.targetSideDb[idx] - learnedProfile.sideDb[idx];
+
+				// Stereo Match ska korrigera Side i förhållande till Mid,
+				// inte försöka EQ-matcha Side-kanalens absoluta spektrum.
+				// Skillnaden mellan Side och Mid i dB motsvarar Side/Mid-
+				// energiförhållandet för det aktuella frekvensbandet.
+				const float learnedWidthDb = juce::jlimit(
+					-36.0f, 6.0f, learnedProfile.sideDb[idx] - learnedProfile.midDb[idx]);
+				const float targetWidthDb = juce::jlimit(
+					-36.0f, 6.0f, targetProfile.targetSideDb[idx] - targetProfile.targetMidDb[idx]);
+				const float widthDifferenceDb = targetWidthDb - learnedWidthDb;
 
 				targetM = juce::jlimit(-9.0f, 9.0f, rawDiffM * 0.75f) * matchScale;
-				targetS = juce::jlimit(-9.0f, 9.0f, rawDiffS * 0.75f) * stereoScale;
+
+				// Positiv korrigering ökar befintlig Side-information; negativ
+				// korrigering minskar den. Begränsningen skyddar mot extrema
+				// värden i band med mycket lite Side-energi.
+				targetS = juce::jlimit(-9.0f, 9.0f, widthDifferenceDb) * stereoScale;
 			}
 
 			targetMidGainDb[idx] = targetM;
