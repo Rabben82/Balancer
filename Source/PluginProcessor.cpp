@@ -229,15 +229,14 @@ void BalancerAudioProcessor::setStateInformation(
 			restoredProfile.isValid = isComplete;
 		}
 
-		// Ta bort vår privata XML-nod innan APVTS får tillbaka sin ValueTree.
-		auto stateXml = xml->createCopy();
-		if (auto* savedProfileXml = stateXml->getChildByName("LEARNED_PROFILE"))
-			stateXml->removeChildElement(savedProfileXml, true);
+		// Läs XML till en ValueTree och ta bort vår privata profilnod innan
+		// trädet skickas till APVTS. Då behöver vi inte kopiera XmlElement.
+		auto restoredState = juce::ValueTree::fromXml(*xml);
+		const auto profileNode = restoredState.getChildWithName("LEARNED_PROFILE");
+		if (profileNode.isValid())
+			restoredState.removeChild(profileNode, nullptr);
 
-		parameters.replaceState(juce::ValueTree::fromXml(*stateXml));
-
-		// Även ett äldre state utan Learn-data ska återställa frånvaro av profil.
-		engine.restoreLearnedProfile(restoredProfile);
+		parameters.replaceState(restoredState);
 
 		// ValueTree restore sker utanför processBlock; spegla UI-state till atomics.
 		masterMode.store(static_cast<bool>(parameters.state.getProperty(masterModeProp, false)), std::memory_order_relaxed);
