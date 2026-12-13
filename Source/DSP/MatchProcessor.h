@@ -167,7 +167,9 @@ public:
 			return;
 
 		const float matchScale = juce::jlimit(0.0f, 1.0f, matchAmountPct * 0.01f);
-		const float stereoScale = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f) * matchScale;
+		// Stereo Match är separat: 100 % betyder full korrigering mot
+		// referensens frekvensberoende Side/Mid-förhållande.
+		const float stereoScale = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
 
 		for (int b = 0; b < numBands; ++b)
 		{
@@ -175,26 +177,38 @@ public:
 			float targetM = 0.0f;
 			float targetS = 0.0f;
 
-			if (learnedProfile.isValid && matchScale > 0.0001f)
+			if (learnedProfile.isValid)
 			{
-				const float rawDiffM = targetProfile.targetMidDb[idx] - learnedProfile.midDb[idx];
+				// Match Amount styr endast den tonala Mid-matchningen.
+				if (matchScale > 0.0001f)
+				{
+					const float rawDiffM = targetProfile.targetMidDb[idx] - learnedProfile.midDb[idx];
+					targetM = juce::jlimit(-9.0f, 9.0f, rawDiffM * 0.75f) * matchScale;
+				}
 
-				// Stereo Match ska korrigera Side i förhållande till Mid,
-				// inte försöka EQ-matcha Side-kanalens absoluta spektrum.
-				// Skillnaden mellan Side och Mid i dB motsvarar Side/Mid-
-				// energiförhållandet för det aktuella frekvensbandet.
+				// Jämför Side/Mid-energiförhållandet i samma frekvensband.
+				// Om materialet är bredare än referensen blir skillnaden negativ
+				// och Side dämpas. Om referensen är bredare blir den positiv.
 				const float learnedWidthDb = juce::jlimit(
 					-36.0f, 6.0f, learnedProfile.sideDb[idx] - learnedProfile.midDb[idx]);
 				const float targetWidthDb = juce::jlimit(
 					-36.0f, 6.0f, targetProfile.targetSideDb[idx] - targetProfile.targetMidDb[idx]);
 				const float widthDifferenceDb = targetWidthDb - learnedWidthDb;
 
-				targetM = juce::jlimit(-9.0f, 9.0f, rawDiffM * 0.75f) * matchScale;
+				// Förstärk inte ett band där Learn i praktiken inte hittade
+				// någon Side-information. En helt mono källa kan inte breddas
+				// genom att förstärka en Side-signal som inte finns.
+				constexpr float minimumSideLevelForBoostDb = -60.0f;
+				const bool hasSideInformation =
+					learnedProfile.sideDb[idx] >= minimumSideLevelForBoostDb;
+				const float safeWidthDifferenceDb =
+					(widthDifferenceDb > 0.0f && !hasSideInformation)
+						? 0.0f
+						: widthDifferenceDb;
 
-				// Positiv korrigering ökar befintlig Side-information; negativ
-				// korrigering minskar den. Begränsningen skyddar mot extrema
-				// värden i band med mycket lite Side-energi.
-				targetS = juce::jlimit(-9.0f, 9.0f, widthDifferenceDb) * stereoScale;
+				// Begränsad korrigering per band; Stereo Match skalar den
+				// linjärt från 0 till 100 procent.
+				targetS = juce::jlimit(-6.0f, 6.0f, safeWidthDifferenceDb * 0.65f) * stereoScale;
 			}
 
 			targetMidGainDb[idx] = targetM;
@@ -269,11 +283,10 @@ private:
 				smoothedSideGainDb[idx] += coeffSmoothingAlpha * (targetSideGainDb[idx] - smoothedSideGainDb[idx]);
 			}
 
-			if (std::abs(smoothedMidGainDb[idx]) > 0.02f)
-				midFilters[idx].setPeak(bandCosOmega[idx], bandSinOmega[idx], bandQ, smoothedMidGainDb[idx]);
-
-			if (std::abs(smoothedSideGainDb[idx]) > 0.02f)
-				sideFilters[idx].setPeak(bandCosOmega[idx], bandSinOmega[idx], bandQ, smoothedSideGainDb[idx]);
+			// Uppdatera även när gain går mot 0 dB. Annars kan ett filter
+			// behålla gamla koefficienter efter att korrigeringen stängts av.
+			midFilters[idx].setPeak(bandCosOmega[idx], bandSinOmega[idx], bandQ, smoothedMidGainDb[idx]);
+			sideFilters[idx].setPeak(bandCosOmega[idx], bandSinOmega[idx], bandQ, smoothedSideGainDb[idx]);
 		}
 
 		currentTiltDb = immediate ? smoothedTiltDb.getTargetValue() : smoothedTiltDb.skip(64);
