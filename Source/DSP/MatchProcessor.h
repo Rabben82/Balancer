@@ -2,6 +2,7 @@
 
 #include <JuceHeader.h>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include "AudioAnalyzer.h"
 #include "ProfileManager.h"
@@ -90,6 +91,10 @@ private:
 
 public:
     static constexpr int numBands = AudioAnalyzer::numBands;
+
+    float getStereoLowCorrectionDb() const noexcept { return diagnosticLowCorrectionDb.load(std::memory_order_relaxed); }
+    float getStereoHighCorrectionDb() const noexcept { return diagnosticHighCorrectionDb.load(std::memory_order_relaxed); }
+    bool hasLearnedStereoProfile() const noexcept { return diagnosticLearnedProfileValid.load(std::memory_order_relaxed); }
 
     void prepare(double newSampleRate, int /*maxBlockSize*/, int /*numChannels*/)
     {
@@ -234,6 +239,11 @@ public:
         targetSideHighGainDb = juce::jlimit(-12.0f, 12.0f,
             highWidthDifferenceDb * widthCorrectionScale) * stereoScale;
 
+        // Atomic diagnostic snapshot for safe UI reads from the audio thread.
+        diagnosticLowCorrectionDb.store(targetSideLowGainDb, std::memory_order_relaxed);
+        diagnosticHighCorrectionDb.store(targetSideHighGainDb, std::memory_order_relaxed);
+        diagnosticLearnedProfileValid.store(learnedProfile.isValid, std::memory_order_relaxed);
+
         smoothedTiltDb.setTargetValue(juce::jlimit(-6.0f, 6.0f, tiltDb));
 
         float* left = buffer.getWritePointer(0);
@@ -343,6 +353,10 @@ private:
     float sideHighCosOmega = 0.0f, sideHighSinOmega = 0.0f;
     float tiltLowCosOmega = 0.0f, tiltLowSinOmega = 0.0f;
     float tiltHighCosOmega = 0.0f, tiltHighSinOmega = 0.0f;
+
+    std::atomic<float> diagnosticLowCorrectionDb{ 0.0f };
+    std::atomic<float> diagnosticHighCorrectionDb{ 0.0f };
+    std::atomic<bool> diagnosticLearnedProfileValid{ false };
 
     std::array<float, numBands> targetMidGainDb{};
     std::array<float, numBands> smoothedMidGainDb{};
