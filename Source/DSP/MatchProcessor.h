@@ -3,6 +3,7 @@
 #include <JuceHeader.h>
 #include <array>
 #include <cmath>
+#include <utility>
 #include "AudioAnalyzer.h"
 #include "ProfileManager.h"
 
@@ -313,8 +314,10 @@ private:
 		// för stabil inversion om två närliggande band överlappar kraftigt.
 		for (int row = 0; row < numBands; ++row)
 		{
+			const float evalFreq = juce::jlimit(
+				10.0f, static_cast<float>(sampleRate * 0.45), centerFreqs[static_cast<size_t>(row)]);
 			const double evalOmega = 2.0 * juce::MathConstants<double>::pi
-				* static_cast<double>(centerFreqs[static_cast<size_t>(row)]) / sampleRate;
+				* static_cast<double>(evalFreq) / sampleRate;
 			const float evalCos = static_cast<float>(std::cos(evalOmega));
 			const float evalSin = static_cast<float>(std::sin(evalOmega));
 
