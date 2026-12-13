@@ -2,6 +2,7 @@
 
 #include <JuceHeader.h>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include "AudioAnalyzer.h"
 #include "ProfileManager.h"
