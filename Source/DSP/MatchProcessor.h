@@ -256,8 +256,8 @@ public:
             for (int b = 0; b < numBands; ++b)
             {
                 const auto idx = static_cast<size_t>(b);
-                if (std::abs(smoothedMidGainDb[idx]) > 0.02f)
-                    mid = midFilters[idx].processSample(mid);
+                // Run even at 0 dB so filter state never becomes stale while bypassed.
+                mid = midFilters[idx].processSample(mid);
             }
 
             if (right != nullptr)
