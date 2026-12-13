@@ -68,9 +68,10 @@ private:
 	juce::ValueTree storedStateA;
 	juce::ValueTree storedStateB;
 
-	enum class LearnState { Idle, Listening, Learned };
+	enum class LearnState { Idle, Listening, Learned, Failed };
 	LearnState learnState = LearnState::Idle;
 	float learnProgress = 0.0f;
+	int learnFailureTicks = 0;
 	float animPhase = 0.0f;
 
 	float inMeterLevelL = 0.0f;
