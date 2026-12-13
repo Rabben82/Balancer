@@ -8,6 +8,8 @@
 class AudioAnalyzer
 {
 public:
+	enum class LearnResult : int { Idle = 0, Listening = 1, Succeeded = 2, FailedNoSignal = 3 };
+
 	static constexpr int fftOrder = 12;                  // 2^12 = 4096 samples
 	static constexpr int fftSize = 1 << fftOrder;       // 4096
 	static constexpr int hopSize = fftSize / 2;         // 2048 (50% överlappning)
@@ -42,6 +44,7 @@ public:
 		progress.store(0.0f, std::memory_order_relaxed);
 		startRequested.store(false, std::memory_order_relaxed);
 		profileReady.store(false, std::memory_order_relaxed);
+		learnResult.store(static_cast<int>(LearnResult::Idle), std::memory_order_relaxed);
 
 		ringMid.fill(0.0f);
 		ringSide.fill(0.0f);
@@ -59,7 +62,8 @@ public:
 		// UI-tråden begär en ny analys. Alla analysbuffertar nollställs sedan
 		// av process()-tråden, som ensam äger dem.
 		progress.store(0.0f, std::memory_order_relaxed);
-		profileReady.store(false, std::memory_order_release);
+		// Behåll en tidigare giltig profil tills en ny Learn har lyckats.
+		learnResult.store(static_cast<int>(LearnResult::Listening), std::memory_order_release);
 		startRequested.store(true, std::memory_order_release);
 		state.store(static_cast<int>(State::Listening), std::memory_order_release);
 	}
@@ -68,7 +72,10 @@ public:
 	{
 		if (isLearning())
 		{
+			// Ta även bort en startbegäran som ännu inte hunnit behandlas av audio-tråden.
+			startRequested.store(false, std::memory_order_release);
 			state.store(static_cast<int>(State::Idle), std::memory_order_release);
+			learnResult.store(static_cast<int>(LearnResult::Idle), std::memory_order_release);
 			progress.store(0.0f, std::memory_order_relaxed);
 		}
 	}
@@ -77,7 +84,8 @@ public:
 	{
 		// Audio-tråden är ensam ägare till ringbuffertar och ackumulatorer.
 		// Startbegäran från UI appliceras säkert vid blockgränsen.
-		if (startRequested.exchange(false, std::memory_order_acq_rel))
+		if (startRequested.exchange(false, std::memory_order_acq_rel)
+			&& isLearning())
 		{
 			ringMid.fill(0.0f);
 			ringSide.fill(0.0f);
@@ -87,7 +95,6 @@ public:
 			analyzedFrames = 0;
 			accumMidPower.fill(0.0);
 			accumSidePower.fill(0.0);
-			state.store(static_cast<int>(State::Listening), std::memory_order_release);
 		}
 
 		if (state.load(std::memory_order_acquire) != static_cast<int>(State::Listening))
@@ -151,6 +158,16 @@ public:
 	float getLearnProgress() const noexcept
 	{
 		return progress.load(std::memory_order_relaxed);
+	}
+
+	LearnResult getLearnResult() const noexcept
+	{
+		return static_cast<LearnResult>(learnResult.load(std::memory_order_acquire));
+	}
+
+	void clearLearnResult() noexcept
+	{
+		learnResult.store(static_cast<int>(LearnResult::Idle), std::memory_order_release);
 	}
 
 	// Hämtar den färdiginlärda profilen (används av MatchProcessor i Steg 3)
@@ -306,9 +323,19 @@ private:
 			result.isValid = false;
 		}
 
-		completedProfile = result;
+		if (result.isValid)
+		{
+			completedProfile = result;
+			profileReady.store(true, std::memory_order_release);
+			learnResult.store(static_cast<int>(LearnResult::Succeeded), std::memory_order_release);
+		}
+		else
+		{
+			// Skriv inte över completedProfile: föregående lyckade Learn finns kvar.
+			learnResult.store(static_cast<int>(LearnResult::FailedNoSignal), std::memory_order_release);
+		}
+
 		progress.store(1.0f, std::memory_order_relaxed);
-		profileReady.store(result.isValid, std::memory_order_release);
 		state.store(static_cast<int>(State::Learned), std::memory_order_release);
 	}
 
@@ -340,4 +367,5 @@ private:
 	std::atomic<bool>  startRequested{ false };
 	std::atomic<float> progress{ 0.0f };
 	std::atomic<bool>  profileReady{ false };
+	std::atomic<int>   learnResult{ static_cast<int>(LearnResult::Idle) };
 };
