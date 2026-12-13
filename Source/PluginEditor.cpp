@@ -39,7 +39,7 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 		{
 			isMasterMode = true;
 			audioProcessor.setMasterMode(true);
-			audioProcessor.getParameters().state.setProperty(BalancerAudioProcessor::profileIndexProp, 0, nullptr);
+			audioProcessor.setProfileIndex(0);
 			trackModeButton.setToggleState(false, juce::dontSendNotification);
 			masterModeButton.setToggleState(true, juce::dontSendNotification);
 			updateProfileList();
@@ -71,10 +71,7 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 
 	profileComboBox.onChange = [this]
 		{
-			audioProcessor.getParameters().state.setProperty(
-				BalancerAudioProcessor::profileIndexProp,
-				profileComboBox.getSelectedItemIndex(),
-				nullptr);
+			audioProcessor.setProfileIndex(profileComboBox.getSelectedItemIndex());
 		};
 
 	addAndMakeVisible(profileComboBox);
