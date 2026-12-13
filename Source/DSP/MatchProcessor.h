@@ -191,10 +191,11 @@ public:
 
 				targetM = juce::jlimit(-9.0f, 9.0f, rawDiffM * 0.75f) * matchScale;
 
-				// Positiv korrigering ökar befintlig Side-information; negativ
-				// korrigering minskar den. Begränsningen skyddar mot extrema
-				// värden i band med mycket lite Side-energi.
-				targetS = juce::jlimit(-9.0f, 9.0f, widthDifferenceDb) * stereoScale;
+				// Tillfälligt diagnostiktest: den vanliga frekvensberoende
+				// korrigeringen kopplas ur så att vi isolerar Side-signalvägen.
+				// Den ersätts längre ned av en tydlig, bredbands Side-ökning.
+				// Ta bort testet när signalvägen har verifierats.
+				targetS = 0.0f;
 			}
 
 			targetMidGainDb[idx] = targetM;
@@ -239,6 +240,11 @@ public:
 
 			if (right != nullptr)
 			{
+				// DIAGNOSTIK: Stereo Match 100 % ger +6 dB på Side.
+				// Detta är avsiktligt inte slutlig matchningslogik.
+				const float diagnosticSideGainDb = 6.0f * stereoScale;
+				side *= juce::Decibels::decibelsToGain(diagnosticSideGainDb);
+
 				left[i] = mid + side;
 				right[i] = mid - side;
 			}
