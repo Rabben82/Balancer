@@ -95,6 +95,9 @@ public:
     float getStereoLowCorrectionDb() const noexcept { return diagnosticLowCorrectionDb.load(std::memory_order_relaxed); }
     float getStereoHighCorrectionDb() const noexcept { return diagnosticHighCorrectionDb.load(std::memory_order_relaxed); }
     bool hasLearnedStereoProfile() const noexcept { return diagnosticLearnedProfileValid.load(std::memory_order_relaxed); }
+    float getMeasuredLowSideDeltaDb() const noexcept { return diagnosticMeasuredLowDeltaDb.load(std::memory_order_relaxed); }
+    float getMeasuredHighSideDeltaDb() const noexcept { return diagnosticMeasuredHighDeltaDb.load(std::memory_order_relaxed); }
+    bool hasMeasurableSideSignal() const noexcept { return diagnosticHasSideSignal.load(std::memory_order_relaxed); }
 
     void prepare(double newSampleRate, int /*maxBlockSize*/, int /*numChannels*/)
     {
@@ -151,6 +154,9 @@ public:
         targetSideLowGainDb = targetSideHighGainDb = 0.0f;
         samplesUntilUpdate = 0;
         currentTiltDb = 0.0f;
+        diagnosticMeasuredLowDeltaDb.store(0.0f, std::memory_order_relaxed);
+        diagnosticMeasuredHighDeltaDb.store(0.0f, std::memory_order_relaxed);
+        diagnosticHasSideSignal.store(false, std::memory_order_relaxed);
     }
 
     void process(juce::AudioBuffer<float>& buffer,
@@ -249,6 +255,10 @@ public:
         float* left = buffer.getWritePointer(0);
         float* right = numChannels > 1 ? buffer.getWritePointer(1) : nullptr;
 
+        double sideInputPower = 0.0;
+        double sideAfterLowPower = 0.0;
+        double sideAfterHighPower = 0.0;
+
         for (int i = 0; i < numSamples; ++i)
         {
             if (--samplesUntilUpdate <= 0)
@@ -271,8 +281,11 @@ public:
 
             if (right != nullptr)
             {
+                sideInputPower += static_cast<double>(side) * side;
                 side = sideLowShelf.processSample(side);
+                sideAfterLowPower += static_cast<double>(side) * side;
                 side = sideHighShelf.processSample(side);
+                sideAfterHighPower += static_cast<double>(side) * side;
             }
 
             if (std::abs(currentTiltDb) > 0.02f)
@@ -291,6 +304,25 @@ public:
             {
                 left[i] = mid;
             }
+        }
+
+        // Actual block RMS change in Side signal across each shelf stage.
+        if (right != nullptr && sideInputPower > 1.0e-12)
+        {
+            const double lowRatio = juce::jmax(1.0e-12, sideAfterLowPower) / sideInputPower;
+            const double highRatio = juce::jmax(1.0e-12, sideAfterHighPower) /
+                                     juce::jmax(1.0e-12, sideAfterLowPower);
+            const float lowDeltaDb = static_cast<float>(10.0 * std::log10(lowRatio));
+            const float highDeltaDb = static_cast<float>(10.0 * std::log10(highRatio));
+            diagnosticMeasuredLowDeltaDb.store(juce::jlimit(-60.0f, 24.0f, lowDeltaDb),
+                                                std::memory_order_relaxed);
+            diagnosticMeasuredHighDeltaDb.store(juce::jlimit(-60.0f, 24.0f, highDeltaDb),
+                                                 std::memory_order_relaxed);
+            diagnosticHasSideSignal.store(true, std::memory_order_relaxed);
+        }
+        else
+        {
+            diagnosticHasSideSignal.store(false, std::memory_order_relaxed);
         }
     }
 
@@ -357,6 +389,9 @@ private:
     std::atomic<float> diagnosticLowCorrectionDb{ 0.0f };
     std::atomic<float> diagnosticHighCorrectionDb{ 0.0f };
     std::atomic<bool> diagnosticLearnedProfileValid{ false };
+    std::atomic<float> diagnosticMeasuredLowDeltaDb{ 0.0f };
+    std::atomic<float> diagnosticMeasuredHighDeltaDb{ 0.0f };
+    std::atomic<bool> diagnosticHasSideSignal{ false };
 
     std::array<float, numBands> targetMidGainDb{};
     std::array<float, numBands> smoothedMidGainDb{};
