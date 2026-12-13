@@ -166,6 +166,25 @@ void BalancerAudioProcessor::getStateInformation(
 	const auto state = parameters.copyState();
 	std::unique_ptr<juce::XmlElement> xml(state.createXml());
 
+	// Learn-profilen är plugin-data, inte en vanlig rattparameter.
+	// Spara både Mid och Side tillsammans med APVTS-state så DAW-projektet
+	// kan återskapa exakt den senast lyckade analysen.
+	const auto learnedProfile = engine.getLearnedProfileForState();
+	if (learnedProfile.isValid)
+	{
+		auto* profileXml = xml->createNewChildElement("LEARNED_PROFILE");
+		profileXml->setAttribute("version", 1);
+
+		for (int b = 0; b < AudioAnalyzer::numBands; ++b)
+		{
+			const auto index = static_cast<size_t>(b);
+			profileXml->setAttribute("mid" + juce::String(b),
+				static_cast<double>(learnedProfile.midDb[index]));
+			profileXml->setAttribute("side" + juce::String(b),
+				static_cast<double>(learnedProfile.sideDb[index]));
+		}
+	}
+
 	copyXmlToBinary(*xml, destData);
 }
 
@@ -178,8 +197,47 @@ void BalancerAudioProcessor::setStateInformation(
 
 	if (xml != nullptr && xml->hasTagName(parameters.state.getType()))
 	{
-		parameters.replaceState(
-			juce::ValueTree::fromXml(*xml));
+		AudioAnalyzer::SpectralProfile restoredProfile;
+		auto* profileXml = xml->getChildByName("LEARNED_PROFILE");
+
+		if (profileXml != nullptr && profileXml->getIntAttribute("version", 0) == 1)
+		{
+			bool isComplete = true;
+			for (int b = 0; b < AudioAnalyzer::numBands; ++b)
+			{
+				const auto index = static_cast<size_t>(b);
+				const auto midName = "mid" + juce::String(b);
+				const auto sideName = "side" + juce::String(b);
+
+				if (!profileXml->hasAttribute(midName) || !profileXml->hasAttribute(sideName))
+				{
+					isComplete = false;
+					break;
+				}
+
+				const double midValue = profileXml->getDoubleAttribute(midName);
+				const double sideValue = profileXml->getDoubleAttribute(sideName);
+				if (!juce::isFinite(midValue) || !juce::isFinite(sideValue))
+				{
+					isComplete = false;
+					break;
+				}
+
+				restoredProfile.midDb[index] = static_cast<float>(midValue);
+				restoredProfile.sideDb[index] = static_cast<float>(sideValue);
+			}
+			restoredProfile.isValid = isComplete;
+		}
+
+		// Ta bort vår privata XML-nod innan APVTS får tillbaka sin ValueTree.
+		auto stateXml = xml->createCopy();
+		if (auto* savedProfileXml = stateXml->getChildByName("LEARNED_PROFILE"))
+			stateXml->removeChildElement(savedProfileXml, true);
+
+		parameters.replaceState(juce::ValueTree::fromXml(*stateXml));
+
+		if (restoredProfile.isValid)
+			engine.restoreLearnedProfile(restoredProfile);
 
 		// ValueTree restore sker utanför processBlock; spegla UI-state till atomics.
 		masterMode.store(static_cast<bool>(parameters.state.getProperty(masterModeProp, false)), std::memory_order_relaxed);
