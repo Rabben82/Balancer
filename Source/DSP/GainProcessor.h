@@ -14,6 +14,7 @@ public:
 		sampleRate = newSampleRate > 0.0 ? newSampleRate : 44100.0;
 
 		dryBuffer.setSize(numChannels, maxBlockSize, false, true, true);
+		capturedSamples = 0;
 
 		outputGainSmoothed.reset(sampleRate, 0.020);   // 20 ms ramp
 		autoGainDbSmoothed.reset(sampleRate, 0.250);   // 250 ms mjuk utjämning för Auto Gain
@@ -36,6 +37,7 @@ public:
 	void reset()
 	{
 		dryBuffer.clear();
+		capturedSamples = 0;
 		inMeanSquare = 0.0f;
 		outMeanSquare = 0.0f;
 		heldAutoDb = 0.0f;
@@ -55,10 +57,10 @@ public:
 	void captureInput(const juce::AudioBuffer<float>& buffer)
 	{
 		const int numChannels = juce::jmin(buffer.getNumChannels(), dryBuffer.getNumChannels());
-		const int numSamples = juce::jmin(buffer.getNumSamples(), dryBuffer.getNumSamples());
+		capturedSamples = juce::jmin(buffer.getNumSamples(), dryBuffer.getNumSamples());
 
 		for (int ch = 0; ch < numChannels; ++ch)
-			dryBuffer.copyFrom(ch, 0, buffer, ch, 0, numSamples);
+			dryBuffer.copyFrom(ch, 0, buffer, ch, 0, capturedSamples);
 	}
 
 	// Kallas EFTER EQ/Match-bearbetning
@@ -86,7 +88,7 @@ public:
 
 			for (int ch = 0; ch < numChannels; ++ch)
 			{
-				const float drySample = (ch < dryChannels) ? dryBuffer.getSample(ch, i) : 0.0f;
+				const float drySample = getDrySample(buffer, ch, i, dryChannels);
 				const float wetSample = buffer.getSample(ch, i);
 				sumSqIn += drySample * drySample;
 				sumSqOut += wetSample * wetSample;
@@ -122,7 +124,7 @@ public:
 			// 3. Applicera Gain & Klickfri Bypass-crossfade per kanal
 			for (int ch = 0; ch < numChannels; ++ch)
 			{
-				const float drySample = (ch < dryChannels) ? dryBuffer.getSample(ch, i) : 0.0f;
+				const float drySample = getDrySample(buffer, ch, i, dryChannels);
 				const float wetSample = buffer.getSample(ch, i) * totalWetGain;
 				const float finalSample = drySample * dryMix + wetSample * wetMix;
 
@@ -174,8 +176,22 @@ public:
 	float getAutoGainCompDb() const noexcept { return autoGainCompDb.load(std::memory_order_relaxed); }
 
 private:
+	float getDrySample(const juce::AudioBuffer<float>& wetBuffer, int channel, int sample, int dryChannels) const noexcept
+	{
+		// En DAW kan i vissa lägen skicka större block än prepareToPlay angav.
+		// Utanför den förallokerade torrbufferten faller vi tillbaka till den
+		// aktuella signalen i stället för att läsa utanför bufferten.
+		if (channel >= dryChannels)
+			return 0.0f;
+
+		return sample < capturedSamples
+			? dryBuffer.getSample(channel, sample)
+			: wetBuffer.getSample(channel, sample);
+	}
+
 	double sampleRate = 44100.0;
 	juce::AudioBuffer<float> dryBuffer;
+	int capturedSamples = 0;
 
 	juce::SmoothedValue<float, juce::ValueSmoothingTypes::Multiplicative> outputGainSmoothed;
 	juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> autoGainDbSmoothed;
