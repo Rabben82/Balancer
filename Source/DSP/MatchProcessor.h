@@ -120,6 +120,8 @@ public:
 			targetSideGainDb[static_cast<size_t>(b)] = 0.0f;
 		}
 
+		buildSideResponseInverse();
+
 		const double lowTiltOmega = 2.0 * juce::MathConstants<double>::pi * juce::jmin(650.0, sampleRate * 0.45) / sampleRate;
 		const double highTiltOmega = 2.0 * juce::MathConstants<double>::pi * juce::jmin(1500.0, sampleRate * 0.45) / sampleRate;
 		tiltLowCosOmega = static_cast<float>(std::cos(lowTiltOmega));
@@ -171,11 +173,12 @@ public:
 		// referensens frekvensberoende Side/Mid-förhållande.
 		const float stereoScale = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
 
+		std::array<float, numBands> desiredSideResponseDb{};
+
 		for (int b = 0; b < numBands; ++b)
 		{
 			const size_t idx = static_cast<size_t>(b);
 			float targetM = 0.0f;
-			float targetS = 0.0f;
 
 			if (learnedProfile.isValid)
 			{
@@ -208,11 +211,24 @@ public:
 
 				// Begränsad korrigering per band; Stereo Match skalar den
 				// linjärt från 0 till 100 procent.
-				targetS = juce::jlimit(-6.0f, 6.0f, safeWidthDifferenceDb * 0.65f) * stereoScale;
+				desiredSideResponseDb[idx] =
+					juce::jlimit(-6.0f, 6.0f, safeWidthDifferenceDb * 0.65f) * stereoScale;
 			}
 
 			targetMidGainDb[idx] = targetM;
-			targetSideGainDb[idx] = targetS;
+		}
+
+		// Peaking-filtren överlappar. Lös därför ut filtergain så att den
+		// sammanlagda responsen vid bandcentrumen följer önskad kurva.
+		for (int filterBand = 0; filterBand < numBands; ++filterBand)
+		{
+			float filterGainDb = 0.0f;
+			for (int responseBand = 0; responseBand < numBands; ++responseBand)
+				filterGainDb += sideResponseInverse[static_cast<size_t>(filterBand)][static_cast<size_t>(responseBand)]
+					* desiredSideResponseDb[static_cast<size_t>(responseBand)];
+
+			targetSideGainDb[static_cast<size_t>(filterBand)] =
+				juce::jlimit(-6.0f, 6.0f, filterGainDb);
 		}
 
 		smoothedTiltDb.setTargetValue(juce::jlimit(-6.0f, 6.0f, tiltDb));
@@ -264,6 +280,107 @@ public:
 	}
 
 private:
+	static float getPeakResponseDb(float filterCos, float filterSin,
+		float evaluationCos, float evaluationSin, float q) noexcept
+	{
+		const double a = std::pow(10.0, 1.0 / 40.0); // 1 dB test peak
+		const double alpha = static_cast<double>(filterSin) / (2.0 * static_cast<double>(q));
+		const double a0 = 1.0 + alpha / a;
+		const double b0 = (1.0 + alpha * a) / a0;
+		const double b1 = (-2.0 * filterCos) / a0;
+		const double b2 = (1.0 - alpha * a) / a0;
+		const double a1 = (-2.0 * filterCos) / a0;
+		const double a2 = (1.0 - alpha / a) / a0;
+
+		const double nr = b0 + b1 * evaluationCos + b2 * (evaluationCos * evaluationCos - evaluationSin * evaluationSin);
+		const double ni = -b1 * evaluationSin - 2.0 * b2 * evaluationCos * evaluationSin;
+		const double dr = 1.0 + a1 * evaluationCos + a2 * (evaluationCos * evaluationCos - evaluationSin * evaluationSin);
+		const double di = -a1 * evaluationSin - 2.0 * a2 * evaluationCos * evaluationSin;
+		const double numeratorPower = nr * nr + ni * ni;
+		const double denominatorPower = dr * dr + di * di;
+		return static_cast<float>(10.0 * std::log10(
+			juce::jmax(1.0e-12, numeratorPower / juce::jmax(1.0e-12, denominatorPower))));
+	}
+
+	void buildSideResponseInverse() noexcept
+	{
+		constexpr float bandQ = 3.6f;
+		constexpr double regularization = 0.015;
+		std::array<std::array<double, numBands * 2>, numBands> augmented{};
+
+		// A[row][column] beskriver hur mycket ett filters gain påverkar
+		// nivån vid respektive bandcentrum. Diagonalen regulariseras lätt
+		// för stabil inversion om två närliggande band överlappar kraftigt.
+		for (int row = 0; row < numBands; ++row)
+		{
+			const double evalOmega = 2.0 * juce::MathConstants<double>::pi
+				* static_cast<double>(centerFreqs[static_cast<size_t>(row)]) / sampleRate;
+			const float evalCos = static_cast<float>(std::cos(evalOmega));
+			const float evalSin = static_cast<float>(std::sin(evalOmega));
+
+			for (int column = 0; column < numBands; ++column)
+			{
+				const size_t col = static_cast<size_t>(column);
+				const float response = getPeakResponseDb(
+					bandCosOmega[col], bandSinOmega[col], evalCos, evalSin, bandQ);
+				augmented[static_cast<size_t>(row)][col] =
+					static_cast<double>(response) + (row == column ? regularization : 0.0);
+				augmented[static_cast<size_t>(row)][static_cast<size_t>(numBands + column)] =
+					(row == column ? 1.0 : 0.0);
+			}
+		}
+
+		// Gauss-Jordan med partiell pivotering. Körs endast i prepare(),
+		// aldrig i audio-processorn.
+		for (int pivot = 0; pivot < numBands; ++pivot)
+		{
+			int bestRow = pivot;
+			double bestMagnitude = std::abs(
+				augmented[static_cast<size_t>(pivot)][static_cast<size_t>(pivot)]);
+			for (int row = pivot + 1; row < numBands; ++row)
+			{
+				const double candidate = std::abs(
+					augmented[static_cast<size_t>(row)][static_cast<size_t>(pivot)]);
+				if (candidate > bestMagnitude)
+				{
+					bestMagnitude = candidate;
+					bestRow = row;
+				}
+			}
+
+			if (bestRow != pivot)
+				std::swap(augmented[static_cast<size_t>(pivot)], augmented[static_cast<size_t>(bestRow)]);
+
+			const double divisor = augmented[static_cast<size_t>(pivot)][static_cast<size_t>(pivot)];
+			if (std::abs(divisor) < 1.0e-10)
+			{
+				for (int i = 0; i < numBands; ++i)
+					for (int j = 0; j < numBands; ++j)
+						sideResponseInverse[static_cast<size_t>(i)][static_cast<size_t>(j)] =
+							(i == j ? 1.0f : 0.0f);
+				return;
+			}
+
+			for (int column = 0; column < numBands * 2; ++column)
+				augmented[static_cast<size_t>(pivot)][static_cast<size_t>(column)] /= divisor;
+
+			for (int row = 0; row < numBands; ++row)
+			{
+				if (row == pivot)
+					continue;
+				const double factor = augmented[static_cast<size_t>(row)][static_cast<size_t>(pivot)];
+				for (int column = 0; column < numBands * 2; ++column)
+					augmented[static_cast<size_t>(row)][static_cast<size_t>(column)] -=
+						factor * augmented[static_cast<size_t>(pivot)][static_cast<size_t>(column)];
+			}
+		}
+
+		for (int row = 0; row < numBands; ++row)
+			for (int column = 0; column < numBands; ++column)
+				sideResponseInverse[static_cast<size_t>(row)][static_cast<size_t>(column)] =
+					static_cast<float>(augmented[static_cast<size_t>(row)][static_cast<size_t>(numBands + column)]);
+	}
+
 	void updateAllFilters(bool immediate) noexcept
 	{
 		constexpr float bandQ = 3.6f;
@@ -312,6 +429,7 @@ private:
 	float tiltLowSinOmega = 0.0f;
 	float tiltHighCosOmega = 0.0f;
 	float tiltHighSinOmega = 0.0f;
+	std::array<std::array<float, numBands>, numBands> sideResponseInverse{};
 	std::array<float, numBands> targetMidGainDb{};
 	std::array<float, numBands> targetSideGainDb{};
 	std::array<float, numBands> smoothedMidGainDb{};
