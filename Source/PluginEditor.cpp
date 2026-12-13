@@ -288,7 +288,7 @@ void BalancerAudioProcessorEditor::timerCallback()
 	if (isBypassed != powerButton.getToggleState())
 		handleBypassClicked();
 
-	const auto& engine = audioProcessor.getEngine();
+	auto& engine = audioProcessor.getEngine();
 
 	// Synka Learn-status. Misslyckad analys visas tydligt även om en äldre
 	// giltig profil finns kvar och fortsätter användas av DSP-motorn.
