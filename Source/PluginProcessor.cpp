@@ -236,8 +236,8 @@ void BalancerAudioProcessor::setStateInformation(
 
 		parameters.replaceState(juce::ValueTree::fromXml(*stateXml));
 
-		if (restoredProfile.isValid)
-			engine.restoreLearnedProfile(restoredProfile);
+		// Även ett äldre state utan Learn-data ska återställa frånvaro av profil.
+		engine.restoreLearnedProfile(restoredProfile);
 
 		// ValueTree restore sker utanför processBlock; spegla UI-state till atomics.
 		masterMode.store(static_cast<bool>(parameters.state.getProperty(masterModeProp, false)), std::memory_order_relaxed);
