@@ -112,6 +112,20 @@ public:
 	bool hasMeasuredLowBandSignal() const noexcept { return matchProcessor.hasMeasuredLowBandSignal(); }
 	bool hasMeasuredHighBandSignal() const noexcept { return matchProcessor.hasMeasuredHighBandSignal(); }
 
+    void copyMatchEqDiagnostics(std::array<float, AudioAnalyzer::numBands>& requestedDb,
+                                std::array<float, AudioAnalyzer::numBands>& appliedDb) const noexcept
+    {
+        matchProcessor.copyMatchEqDiagnostics(requestedDb, appliedDb);
+    }
+
+    void copyMidSideSignalDiagnostics(std::array<float, MatchProcessor::numDiagnosticBands>& midInputDb,
+                                      std::array<float, MatchProcessor::numDiagnosticBands>& midOutputDb,
+                                      std::array<float, MatchProcessor::numDiagnosticBands>& sideInputDb,
+                                      std::array<float, MatchProcessor::numDiagnosticBands>& sideOutputDb) const noexcept
+    {
+        matchProcessor.copyMidSideSignalDiagnostics(midInputDb, midOutputDb, sideInputDb, sideOutputDb);
+    }
+
 	// Mätare & Auto Gain-status till UI
 	float getInputLevelL() const noexcept { return gainProcessor.getInputLevelL(); }
 	float getInputLevelR() const noexcept { return gainProcessor.getInputLevelR(); }

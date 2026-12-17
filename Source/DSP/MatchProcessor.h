@@ -125,6 +125,34 @@ public:
     bool hasMeasuredLowBandSignal() const noexcept { return diagnosticHasLowBandSignal.load(std::memory_order_relaxed); }
     bool hasMeasuredHighBandSignal() const noexcept { return diagnosticHasHighBandSignal.load(std::memory_order_relaxed); }
 
+    void copyMatchEqDiagnostics(std::array<float, numBands>& requestedDb,
+                                std::array<float, numBands>& appliedDb) const noexcept
+    {
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            requestedDb[index] = diagnosticRequestedMidGainDb[index].load(std::memory_order_relaxed);
+            appliedDb[index] = diagnosticAppliedMidResponseDb[index].load(std::memory_order_relaxed);
+        }
+    }
+
+    static constexpr int numDiagnosticBands = 3;
+
+    void copyMidSideSignalDiagnostics(std::array<float, numDiagnosticBands>& midInputDb,
+                                      std::array<float, numDiagnosticBands>& midOutputDb,
+                                      std::array<float, numDiagnosticBands>& sideInputDb,
+                                      std::array<float, numDiagnosticBands>& sideOutputDb) const noexcept
+    {
+        for (int band = 0; band < numDiagnosticBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            midInputDb[index] = diagnosticMidInputDb[index].load(std::memory_order_relaxed);
+            midOutputDb[index] = diagnosticMidOutputDb[index].load(std::memory_order_relaxed);
+            sideInputDb[index] = diagnosticSideInputDb[index].load(std::memory_order_relaxed);
+            sideOutputDb[index] = diagnosticSideOutputDb[index].load(std::memory_order_relaxed);
+        }
+    }
+
     void prepare(double newSampleRate, int /*maxBlockSize*/, int /*numChannels*/)
     {
         sampleRate = newSampleRate > 0.0 ? newSampleRate : 44100.0;
@@ -139,6 +167,8 @@ public:
             bandCosOmega[idx] = static_cast<float>(std::cos(omega));
             bandSinOmega[idx] = static_cast<float>(std::sin(omega));
             targetMidGainDb[idx] = smoothedMidGainDb[idx] = 0.0f;
+            diagnosticRequestedMidGainDb[idx].store(0.0f, std::memory_order_relaxed);
+            diagnosticAppliedMidResponseDb[idx].store(0.0f, std::memory_order_relaxed);
         }
 
         const auto makeOmega = [this](double frequency, float& cosine, float& sine)
@@ -180,6 +210,21 @@ public:
         lowBandOutputMonitor.setBandPass(lowMonitorCos, lowMonitorSin, 0.65f);
         highBandInputMonitor.setBandPass(highMonitorCos, highMonitorSin, 0.65f);
         highBandOutputMonitor.setBandPass(highMonitorCos, highMonitorSin, 0.65f);
+
+        // Independent monitor filters measure the real Mid/Side signal before
+        // and after the matching EQ, without changing the audio path.
+        constexpr std::array<double, numDiagnosticBands> diagnosticFrequencies{
+            110.0, 1000.0, 8000.0
+        };
+        for (int band = 0; band < numDiagnosticBands; ++band)
+        {
+            float monitorCos = 0.0f, monitorSin = 0.0f;
+            makeOmega(diagnosticFrequencies[static_cast<size_t>(band)], monitorCos, monitorSin);
+            midBandInputMonitors[static_cast<size_t>(band)].setBandPass(monitorCos, monitorSin, 0.65f);
+            midBandOutputMonitors[static_cast<size_t>(band)].setBandPass(monitorCos, monitorSin, 0.65f);
+            sideBandInputMonitors[static_cast<size_t>(band)].setBandPass(monitorCos, monitorSin, 0.65f);
+            sideBandOutputMonitors[static_cast<size_t>(band)].setBandPass(monitorCos, monitorSin, 0.65f);
+        }
         makeOmega(650.0, tiltLowCosOmega, tiltLowSinOmega);
         makeOmega(1500.0, tiltHighCosOmega, tiltHighSinOmega);
 
@@ -201,15 +246,28 @@ public:
         lowBandOutputMonitor.reset();
         highBandInputMonitor.reset();
         highBandOutputMonitor.reset();
+        for (int band = 0; band < numDiagnosticBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            midBandInputMonitors[index].reset();
+            midBandOutputMonitors[index].reset();
+            sideBandInputMonitors[index].reset();
+            sideBandOutputMonitors[index].reset();
+        }
         tiltLowMid.reset();
         tiltHighMid.reset();
         tiltLowSide.reset();
         tiltHighSide.reset();
 
         smoothedMidGainDb.fill(0.0f);
+        for (auto& value : diagnosticRequestedMidGainDb)
+            value.store(0.0f, std::memory_order_relaxed);
+        for (auto& value : diagnosticAppliedMidResponseDb)
+            value.store(0.0f, std::memory_order_relaxed);
         smoothedSideLowGainDb = smoothedSideHighGainDb = 0.0f;
         targetSideLowGainDb = targetSideHighGainDb = 0.0f;
         samplesUntilUpdate = 0;
+        diagnosticUpdateCounter = 0;
         currentTiltDb = 0.0f;
         diagnosticMeasuredLowDeltaDb.store(0.0f, std::memory_order_relaxed);
         diagnosticMeasuredHighDeltaDb.store(0.0f, std::memory_order_relaxed);
@@ -220,6 +278,15 @@ public:
         smoothedHighBandRatio = 1.0f;
         diagnosticHasLowBandSignal.store(false, std::memory_order_relaxed);
         diagnosticHasHighBandSignal.store(false, std::memory_order_relaxed);
+        for (auto& value : diagnosticMidInputDb) value.store(-120.0f, std::memory_order_relaxed);
+        for (auto& value : diagnosticMidOutputDb) value.store(-120.0f, std::memory_order_relaxed);
+        for (auto& value : diagnosticSideInputDb) value.store(-120.0f, std::memory_order_relaxed);
+        for (auto& value : diagnosticSideOutputDb) value.store(-120.0f, std::memory_order_relaxed);
+        for (auto& value : smoothedMidInputPower) value = 0.0f;
+        for (auto& value : smoothedMidOutputPower) value = 0.0f;
+        for (auto& value : smoothedSideInputPower) value = 0.0f;
+        for (auto& value : smoothedSideOutputPower) value = 0.0f;
+        diagnosticPowerInitialized = false;
     }
 
     void process(juce::AudioBuffer<float>& buffer,
@@ -290,6 +357,7 @@ public:
             }
 
             targetMidGainDb[idx] = targetMid;
+            diagnosticRequestedMidGainDb[idx].store(targetMid, std::memory_order_relaxed);
         }
 
         // Solve the 2x2 least-squares system:
@@ -325,6 +393,10 @@ public:
         double lowBandOutputPower = 0.0;
         double highBandInputPower = 0.0;
         double highBandOutputPower = 0.0;
+        std::array<double, numDiagnosticBands> midInputBandPower{};
+        std::array<double, numDiagnosticBands> midOutputBandPower{};
+        std::array<double, numDiagnosticBands> sideInputBandPower{};
+        std::array<double, numDiagnosticBands> sideOutputBandPower{};
 
         for (int i = 0; i < numSamples; ++i)
         {
@@ -339,11 +411,29 @@ public:
             float mid = 0.5f * (l + r);
             float side = right != nullptr ? 0.5f * (l - r) : 0.0f;
 
+            // Measure the incoming Mid and Side components before either EQ.
+            for (int band = 0; band < numDiagnosticBands; ++band)
+            {
+                const auto index = static_cast<size_t>(band);
+                const float midBand = midBandInputMonitors[index].processSample(mid);
+                const float sideBand = sideBandInputMonitors[index].processSample(side);
+                midInputBandPower[index] += static_cast<double>(midBand) * midBand;
+                sideInputBandPower[index] += static_cast<double>(sideBand) * sideBand;
+            }
+
             for (int b = 0; b < numBands; ++b)
             {
                 const auto idx = static_cast<size_t>(b);
                 // Run even at 0 dB so filter state never becomes stale while bypassed.
                 mid = midFilters[idx].processSample(mid);
+            }
+
+            // Measure Mid after its 32-band EQ, before optional Tilt.
+            for (int band = 0; band < numDiagnosticBands; ++band)
+            {
+                const auto index = static_cast<size_t>(band);
+                const float midBand = midBandOutputMonitors[index].processSample(mid);
+                midOutputBandPower[index] += static_cast<double>(midBand) * midBand;
             }
 
             if (right != nullptr)
@@ -358,6 +448,14 @@ public:
                 sideAfterLowPower += static_cast<double>(side) * side;
                 side = sideHighShelf.processSample(side);
                 sideAfterHighPower += static_cast<double>(side) * side;
+
+                // Measure Side after both Stereo Match shelves, before optional Tilt.
+                for (int band = 0; band < numDiagnosticBands; ++band)
+                {
+                    const auto index = static_cast<size_t>(band);
+                    const float sideBand = sideBandOutputMonitors[index].processSample(side);
+                    sideOutputBandPower[index] += static_cast<double>(sideBand) * sideBand;
+                }
 
                 const float lowBandOutput = lowBandOutputMonitor.processSample(side);
                 const float highBandOutput = highBandOutputMonitor.processSample(side);
@@ -382,6 +480,44 @@ public:
                 left[i] = mid;
             }
         }
+
+        // Publish smoothed real-signal measurements for low (110 Hz), mid (1 kHz)
+        // and high (8 kHz). These monitor filters run in parallel and never affect audio.
+        constexpr float diagnosticSmoothing = 0.12f;
+        for (int band = 0; band < numDiagnosticBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            const float midInPower = static_cast<float>(midInputBandPower[index] / numSamples);
+            const float midOutPower = static_cast<float>(midOutputBandPower[index] / numSamples);
+            const float sideInPower = static_cast<float>(sideInputBandPower[index] / numSamples);
+            const float sideOutPower = static_cast<float>(sideOutputBandPower[index] / numSamples);
+
+            if (!diagnosticPowerInitialized)
+            {
+                smoothedMidInputPower[index] = midInPower;
+                smoothedMidOutputPower[index] = midOutPower;
+                smoothedSideInputPower[index] = sideInPower;
+                smoothedSideOutputPower[index] = sideOutPower;
+            }
+            else
+            {
+                smoothedMidInputPower[index] += diagnosticSmoothing * (midInPower - smoothedMidInputPower[index]);
+                smoothedMidOutputPower[index] += diagnosticSmoothing * (midOutPower - smoothedMidOutputPower[index]);
+                smoothedSideInputPower[index] += diagnosticSmoothing * (sideInPower - smoothedSideInputPower[index]);
+                smoothedSideOutputPower[index] += diagnosticSmoothing * (sideOutPower - smoothedSideOutputPower[index]);
+            }
+
+            const auto toDb = [](float power)
+            {
+                return juce::jlimit(-120.0f, 24.0f,
+                    10.0f * std::log10(juce::jmax(1.0e-12f, power)));
+            };
+            diagnosticMidInputDb[index].store(toDb(smoothedMidInputPower[index]), std::memory_order_relaxed);
+            diagnosticMidOutputDb[index].store(toDb(smoothedMidOutputPower[index]), std::memory_order_relaxed);
+            diagnosticSideInputDb[index].store(toDb(smoothedSideInputPower[index]), std::memory_order_relaxed);
+            diagnosticSideOutputDb[index].store(toDb(smoothedSideOutputPower[index]), std::memory_order_relaxed);
+        }
+        diagnosticPowerInitialized = true;
 
         // Compare matching frequency bands before and after the full shelf chain.
         if (right != nullptr && lowBandInputPower > 1.0e-12)
@@ -443,6 +579,27 @@ private:
                                     bandQ, smoothedMidGainDb[idx]);
         }
 
+        // Refresh the diagnostic response at roughly 10 Hz. The calculation
+        // is intentionally throttled so it has negligible impact on the audio thread.
+        if (immediate || --diagnosticUpdateCounter <= 0)
+        {
+            diagnosticUpdateCounter = 70;
+            for (int probeBand = 0; probeBand < numBands; ++probeBand)
+            {
+                const auto probeIndex = static_cast<size_t>(probeBand);
+                const double safeFrequency = juce::jlimit(
+                    10.0, sampleRate * 0.45, static_cast<double>(centerFreqs[probeIndex]));
+                const float omega = static_cast<float>(
+                    2.0 * juce::MathConstants<double>::pi * safeFrequency / sampleRate);
+                float combinedResponseDb = 0.0f;
+                for (int filterBand = 0; filterBand < numBands; ++filterBand)
+                    combinedResponseDb += midFilters[static_cast<size_t>(filterBand)].getMagnitudeDb(omega);
+
+                diagnosticAppliedMidResponseDb[probeIndex].store(
+                    combinedResponseDb, std::memory_order_relaxed);
+            }
+        }
+
         if (immediate)
         {
             smoothedSideLowGainDb = targetSideLowGainDb;
@@ -473,6 +630,7 @@ private:
 
     double sampleRate = 44100.0;
     int samplesUntilUpdate = 0;
+    int diagnosticUpdateCounter = 0;
     float coeffSmoothingAlpha = 0.18f;
     float currentTiltDb = 0.0f;
 
@@ -501,6 +659,17 @@ private:
 
     std::array<float, numBands> targetMidGainDb{};
     std::array<float, numBands> smoothedMidGainDb{};
+    std::array<std::atomic<float>, numBands> diagnosticRequestedMidGainDb{};
+    std::array<std::atomic<float>, numBands> diagnosticAppliedMidResponseDb{};
+    std::array<std::atomic<float>, numDiagnosticBands> diagnosticMidInputDb{};
+    std::array<std::atomic<float>, numDiagnosticBands> diagnosticMidOutputDb{};
+    std::array<std::atomic<float>, numDiagnosticBands> diagnosticSideInputDb{};
+    std::array<std::atomic<float>, numDiagnosticBands> diagnosticSideOutputDb{};
+    std::array<float, numDiagnosticBands> smoothedMidInputPower{};
+    std::array<float, numDiagnosticBands> smoothedMidOutputPower{};
+    std::array<float, numDiagnosticBands> smoothedSideInputPower{};
+    std::array<float, numDiagnosticBands> smoothedSideOutputPower{};
+    bool diagnosticPowerInitialized = false;
     float targetSideLowGainDb = 0.0f;
     float targetSideHighGainDb = 0.0f;
     float smoothedSideLowGainDb = 0.0f;
@@ -513,6 +682,10 @@ private:
     Biquad lowBandOutputMonitor;
     Biquad highBandInputMonitor;
     Biquad highBandOutputMonitor;
+    std::array<Biquad, numDiagnosticBands> midBandInputMonitors;
+    std::array<Biquad, numDiagnosticBands> midBandOutputMonitors;
+    std::array<Biquad, numDiagnosticBands> sideBandInputMonitors;
+    std::array<Biquad, numDiagnosticBands> sideBandOutputMonitors;
     Biquad tiltLowMid;
     Biquad tiltHighMid;
     Biquad tiltLowSide;
