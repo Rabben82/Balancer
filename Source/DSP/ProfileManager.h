@@ -21,6 +21,12 @@ public:
         bool isUserCreated = false;
         std::array<float, numBands> targetMidDb{};
         std::array<float, numBands> targetSideDb{};
+        int analyzedTrackCount = 0;
+        int totalTrackCount = 0;
+        int analyzedFrames = 0;
+        juce::String analysisDate;
+        juce::StringArray sourceTrackNames;
+        juce::StringArray skippedTrackDetails;
     };
 
     ProfileManager()
@@ -62,7 +68,9 @@ public:
     }
 
     bool addUserProfile(const juce::String& profileName, const juce::String& profileDescription,
-        const std::array<float, numBands>& midDb, const std::array<float, numBands>& sideDb)
+        const std::array<float, numBands>& midDb, const std::array<float, numBands>& sideDb,
+        juce::StringArray sourceTrackNames = {}, juce::StringArray skippedTrackDetails = {},
+        int analyzedFrames = 0, int totalTrackCount = 0)
     {
         const auto cleanName = profileName.trim();
         if (cleanName.isEmpty())
@@ -79,6 +87,14 @@ public:
         profile.isUserCreated = true;
         profile.targetMidDb = midDb;
         profile.targetSideDb = sideDb;
+        profile.sourceTrackNames = std::move(sourceTrackNames);
+        profile.skippedTrackDetails = std::move(skippedTrackDetails);
+        profile.analyzedTrackCount = profile.sourceTrackNames.size();
+        profile.totalTrackCount = totalTrackCount > 0
+            ? totalTrackCount
+            : profile.analyzedTrackCount + profile.skippedTrackDetails.size();
+        profile.analyzedFrames = juce::jmax(0, analyzedFrames);
+        profile.analysisDate = juce::Time::getCurrentTime().toISO8601(true);
 
         for (int band = 0; band < numBands; ++band)
         {
@@ -157,6 +173,18 @@ private:
             auto* node = root.createNewChildElement("PROFILE");
             node->setAttribute("name", profile.name);
             node->setAttribute("description", profile.description);
+            node->setAttribute("analyzedTrackCount", profile.analyzedTrackCount);
+            node->setAttribute("totalTrackCount", profile.totalTrackCount);
+            node->setAttribute("analyzedFrames", profile.analyzedFrames);
+            node->setAttribute("analysisDate", profile.analysisDate);
+
+            auto* sourceTracks = node->createNewChildElement("SOURCE_TRACKS");
+            for (const auto& trackName : profile.sourceTrackNames)
+                sourceTracks->createNewChildElement("TRACK")->setAttribute("name", trackName);
+
+            auto* skippedTracks = node->createNewChildElement("SKIPPED_TRACKS");
+            for (const auto& detail : profile.skippedTrackDetails)
+                skippedTracks->createNewChildElement("TRACK")->setAttribute("detail", detail);
             for (int b = 0; b < numBands; ++b)
             {
                 const auto i = static_cast<size_t>(b);
@@ -192,6 +220,21 @@ private:
             profile.description = node->getStringAttribute("description");
             profile.isMaster = true;
             profile.isUserCreated = true;
+            profile.analyzedTrackCount = node->getIntAttribute("analyzedTrackCount", 0);
+            profile.totalTrackCount = node->getIntAttribute("totalTrackCount", 0);
+            profile.analyzedFrames = node->getIntAttribute("analyzedFrames", 0);
+            profile.analysisDate = node->getStringAttribute("analysisDate");
+
+            if (auto* sourceTracks = node->getChildByName("SOURCE_TRACKS"))
+                for (auto* track = sourceTracks->getFirstChildElement(); track != nullptr; track = track->getNextElement())
+                    if (track->hasTagName("TRACK"))
+                        profile.sourceTrackNames.add(track->getStringAttribute("name"));
+
+            if (auto* skippedTracks = node->getChildByName("SKIPPED_TRACKS"))
+                for (auto* track = skippedTracks->getFirstChildElement(); track != nullptr; track = track->getNextElement())
+                    if (track->hasTagName("TRACK"))
+                        profile.skippedTrackDetails.add(track->getStringAttribute("detail"));
+
             if (profile.name.isEmpty())
                 continue;
 
