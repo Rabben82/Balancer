@@ -75,7 +75,25 @@ public:
 	AudioAnalyzer::LearnResult getLearnResult() const noexcept { return audioAnalyzer.getLearnResult(); }
 	void clearLearnResult() noexcept { audioAnalyzer.clearLearnResult(); }
 
+
 	const AudioAnalyzer& getAnalyzer() const noexcept { return audioAnalyzer; }
+
+	int getProfileCount(bool isMasterMode) const noexcept
+	{
+		return profileManager.getProfileCount(isMasterMode);
+	}
+
+	juce::String getProfileName(bool isMasterMode, int index) const
+	{
+		return profileManager.getProfileName(isMasterMode, index);
+	}
+
+	bool addUserProfile(const juce::String& name, const juce::String& description,
+		const std::array<float, AudioAnalyzer::numBands>& midDb,
+		const std::array<float, AudioAnalyzer::numBands>& sideDb)
+	{
+		return profileManager.addUserProfile(name, description, midDb, sideDb);
+	}
 
 	// Diagnostik för Stereo Match (atomiska snapshots från audio-tråden).
 	float getStereoLowCorrectionDb() const noexcept { return matchProcessor.getStereoLowCorrectionDb(); }
