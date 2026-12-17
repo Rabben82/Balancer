@@ -185,7 +185,7 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 
 	stereoDiagnosticLabel.setJustificationType(juce::Justification::centred);
 	stereoDiagnosticLabel.setColour(juce::Label::textColourId, BalancerTheme::textMuted);
-	stereoDiagnosticLabel.setFont(juce::FontOptions(7.5f, juce::Font::bold));
+	stereoDiagnosticLabel.setFont(juce::FontOptions(6.8f, juce::Font::bold));
 	addAndMakeVisible(stereoDiagnosticLabel);
 	stereoDiagnosticLabel.setText("LEARN: WAITING  |  LOW: -- dB  |  HIGH: -- dB",
 		juce::dontSendNotification);
@@ -226,7 +226,7 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	tiltSlider.onValueChange();
 	outputSlider.onValueChange();
 
-	setSize(420, 772);
+	setSize(420, 820);
 	startTimerHz(30);
 }
 
@@ -406,6 +406,12 @@ void BalancerAudioProcessorEditor::timerCallback()
 	std::array<float, AudioAnalyzer::numBands> appliedEqDb{};
 	engine.copyMatchEqDiagnostics(requestedEqDb, appliedEqDb);
 
+	std::array<float, MatchProcessor::numDiagnosticBands> midInputDb{};
+	std::array<float, MatchProcessor::numDiagnosticBands> midOutputDb{};
+	std::array<float, MatchProcessor::numDiagnosticBands> sideInputDb{};
+	std::array<float, MatchProcessor::numDiagnosticBands> sideOutputDb{};
+	engine.copyMidSideSignalDiagnostics(midInputDb, midOutputDb, sideInputDb, sideOutputDb);
+
 	// Visa samtliga 32 EQ-band i åtta kompakta rader (fyra band per rad).
 	// Varje värde visas som REQ/APPLIED så vi kan jämföra önskad och beräknad respons.
 	juce::String eqDiagnosticLines;
@@ -427,13 +433,31 @@ void BalancerAudioProcessorEditor::timerCallback()
 		eqDiagnosticLines += (eqDiagnosticLines.isEmpty() ? "" : "\n") + line;
 	}
 
+	// Real input/output deltas. Positive WIDTH means Side increased relative to Mid.
+	const std::array<juce::String, MatchProcessor::numDiagnosticBands> bandNames{
+		"LOW", "MID", "HIGH"
+	};
+	juce::String signalDiagnosticLines = "SIGNAL DELTA dB (WIDTH = SIDE delta - MID delta)";
+	for (int band = 0; band < MatchProcessor::numDiagnosticBands; ++band)
+	{
+		const auto index = static_cast<size_t>(band);
+		const float midDelta = midOutputDb[index] - midInputDb[index];
+		const float sideDelta = sideOutputDb[index] - sideInputDb[index];
+		const bool hasSideSignal = sideInputDb[index] > -110.0f;
+		const juce::String sideText = hasSideSignal ? signedDb(sideDelta) : juce::String("--");
+		const juce::String widthText = hasSideSignal ? signedDb(sideDelta - midDelta) : juce::String("--");
+		signalDiagnosticLines += "\\n" + bandNames[index] + "  MID " + signedDb(midDelta)
+			+ " | SIDE " + sideText + " | WIDTH " + widthText;
+	}
+
 	stereoDiagnosticLabel.setText(
 		juce::String(hasStereoLearn ? "LEARN: READY" : "LEARN: WAITING")
 		+ " | LOW " + signedDb(lowCorrection)
 		+ " / BAND " + (hasMeasuredLowBand ? signedDb(measuredLowDelta) : juce::String("--"))
 		+ " | HIGH " + signedDb(highCorrection)
 		+ " / BAND " + (hasMeasuredHighBand ? signedDb(measuredHighDelta) : juce::String("--"))
-		+ "\nREQ/APPLIED (dB):\n" + eqDiagnosticLines,
+		+ "\nREQ/APPLIED (dB):\n" + eqDiagnosticLines
+		+ "\n" + signalDiagnosticLines,
 		juce::dontSendNotification);
 
 	// Läs riktiga realtidsnivåer (IN och OUT) samt Auto Gain-kompensation från BalancerEngine
@@ -790,7 +814,7 @@ void BalancerAudioProcessorEditor::resized()
 
 	headerArea = area.removeFromTop(54);
 	profileArea = area.removeFromTop(144);
-	mainArea = area.removeFromTop(415);
+	mainArea = area.removeFromTop(463);
 	bottomArea = area.removeFromTop(132);
 	footerArea = area;
 
@@ -829,7 +853,7 @@ void BalancerAudioProcessorEditor::resized()
 	int stereoSize = 66;
 	stereoMatchSlider.setBounds((getWidth() - stereoSize) / 2, matchSlider.getBottom() + 58, stereoSize, stereoSize);
 	stereoMatchValueLabel.setBounds((getWidth() - 60) / 2, stereoMatchSlider.getBottom() - 4, 60, 15);
-	stereoDiagnosticLabel.setBounds(8, stereoMatchSlider.getBottom() + 9, getWidth() - 16, 112);
+	stereoDiagnosticLabel.setBounds(8, stereoMatchSlider.getBottom() + 9, getWidth() - 16, 160);
 
 	// Nedre kontroller: TILT, AUTO GAIN, OUTPUT
 	int sideKnobSize = 72;
