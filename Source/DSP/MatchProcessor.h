@@ -221,6 +221,7 @@ public:
         smoothedSideLowGainDb = smoothedSideHighGainDb = 0.0f;
         targetSideLowGainDb = targetSideHighGainDb = 0.0f;
         samplesUntilUpdate = 0;
+        diagnosticUpdateCounter = 0;
         currentTiltDb = 0.0f;
         diagnosticMeasuredLowDeltaDb.store(0.0f, std::memory_order_relaxed);
         diagnosticMeasuredHighDeltaDb.store(0.0f, std::memory_order_relaxed);
@@ -455,21 +456,25 @@ private:
                                     bandQ, smoothedMidGainDb[idx]);
         }
 
-        // Measure the combined response of the complete cascaded Mid EQ at
-        // every profile-band center. This is diagnostic only; no audio is changed.
-        for (int probeBand = 0; probeBand < numBands; ++probeBand)
+        // Refresh the diagnostic response at roughly 10 Hz. The calculation
+        // is intentionally throttled so it has negligible impact on the audio thread.
+        if (immediate || --diagnosticUpdateCounter <= 0)
         {
-            const auto probeIndex = static_cast<size_t>(probeBand);
-            const double safeFrequency = juce::jlimit(
-                10.0, sampleRate * 0.45, static_cast<double>(centerFreqs[probeIndex]));
-            const float omega = static_cast<float>(
-                2.0 * juce::MathConstants<double>::pi * safeFrequency / sampleRate);
-            float combinedResponseDb = 0.0f;
-            for (int filterBand = 0; filterBand < numBands; ++filterBand)
-                combinedResponseDb += midFilters[static_cast<size_t>(filterBand)].getMagnitudeDb(omega);
+            diagnosticUpdateCounter = 70;
+            for (int probeBand = 0; probeBand < numBands; ++probeBand)
+            {
+                const auto probeIndex = static_cast<size_t>(probeBand);
+                const double safeFrequency = juce::jlimit(
+                    10.0, sampleRate * 0.45, static_cast<double>(centerFreqs[probeIndex]));
+                const float omega = static_cast<float>(
+                    2.0 * juce::MathConstants<double>::pi * safeFrequency / sampleRate);
+                float combinedResponseDb = 0.0f;
+                for (int filterBand = 0; filterBand < numBands; ++filterBand)
+                    combinedResponseDb += midFilters[static_cast<size_t>(filterBand)].getMagnitudeDb(omega);
 
-            diagnosticAppliedMidResponseDb[probeIndex].store(
-                combinedResponseDb, std::memory_order_relaxed);
+                diagnosticAppliedMidResponseDb[probeIndex].store(
+                    combinedResponseDb, std::memory_order_relaxed);
+            }
         }
 
         if (immediate)
@@ -502,6 +507,7 @@ private:
 
     double sampleRate = 44100.0;
     int samplesUntilUpdate = 0;
+    int diagnosticUpdateCounter = 0;
     float coeffSmoothingAlpha = 0.18f;
     float currentTiltDb = 0.0f;
 
