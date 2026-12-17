@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cmath>
 #include <vector>
+#include <utility>
 #include "AudioAnalyzer.h"
 
 class ProfileManager
