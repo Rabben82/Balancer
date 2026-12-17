@@ -425,8 +425,8 @@ void BalancerAudioProcessorEditor::timerCallback()
 		+ " / BAND " + (hasMeasuredLowBand ? signedDb(measuredLowDelta) : juce::String("--"))
 		+ " | HIGH " + signedDb(highCorrection)
 		+ " / BAND " + (hasMeasuredHighBand ? signedDb(measuredHighDelta) : juce::String("--"))
-		+ "\\nEQ REQ/APPLIED: " + highEqLineA
-		+ "\\nEQ REQ/APPLIED: " + highEqLineB,
+		+ "\nEQ REQ/APPLIED: " + highEqLineA
+		+ "\nEQ REQ/APPLIED: " + highEqLineB,
 		juce::dontSendNotification);
 
 	// Läs riktiga realtidsnivåer (IN och OUT) samt Auto Gain-kompensation från BalancerEngine
