@@ -111,7 +111,25 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 		const juce::String& name, const juce::String& description)
 	{
 		auto& engine = audioProcessor.getEngine();
-		if (!engine.addUserProfile(name, description, result.midDb, result.sideDb))
+		juce::StringArray acceptedTrackNames;
+		juce::StringArray skippedTrackDetails;
+		int analyzedFrames = 0;
+		for (const auto& track : result.tracks)
+		{
+			if (track.isValid)
+			{
+				acceptedTrackNames.add(track.fileName);
+				analyzedFrames += track.analyzedFrames;
+			}
+			else
+			{
+				skippedTrackDetails.add(track.fileName + ": " + track.error);
+			}
+		}
+
+		if (!engine.addUserProfile(name, description, result.midDb, result.sideDb,
+			acceptedTrackNames, skippedTrackDetails, analyzedFrames,
+			static_cast<int>(result.tracks.size())))
 			return false;
 
 		isMasterMode = true;
