@@ -118,6 +118,14 @@ public:
         matchProcessor.copyMatchEqDiagnostics(requestedDb, appliedDb);
     }
 
+    void copyMidSideSignalDiagnostics(std::array<float, MatchProcessor::numDiagnosticBands>& midInputDb,
+                                      std::array<float, MatchProcessor::numDiagnosticBands>& midOutputDb,
+                                      std::array<float, MatchProcessor::numDiagnosticBands>& sideInputDb,
+                                      std::array<float, MatchProcessor::numDiagnosticBands>& sideOutputDb) const noexcept
+    {
+        matchProcessor.copyMidSideSignalDiagnostics(midInputDb, midOutputDb, sideInputDb, sideOutputDb);
+    }
+
 	// Mätare & Auto Gain-status till UI
 	float getInputLevelL() const noexcept { return gainProcessor.getInputLevelL(); }
 	float getInputLevelR() const noexcept { return gainProcessor.getInputLevelR(); }
