@@ -67,11 +67,42 @@ public:
         statusLabel.setJustificationType(juce::Justification::topLeft);
         addAndMakeVisible(statusLabel);
 
+        profileNameLabel.setText("PROFILE NAME", juce::dontSendNotification);
+        profileNameLabel.setColour(juce::Label::textColourId, juce::Colours::lightgrey);
+        profileNameLabel.setFont(juce::FontOptions(10.0f, juce::Font::bold));
+        addAndMakeVisible(profileNameLabel);
+
+        profileNameEditor.setText("Atmospheric Modern Metal", juce::dontSendNotification);
+        profileNameEditor.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff171a28));
+        profileNameEditor.setColour(juce::TextEditor::textColourId, juce::Colours::white);
+        profileNameEditor.setColour(juce::TextEditor::outlineColourId, juce::Colour(0xff41465d));
+        addAndMakeVisible(profileNameEditor);
+
+        profileDescriptionLabel.setText("PROFILE DESCRIPTION", juce::dontSendNotification);
+        profileDescriptionLabel.setColour(juce::Label::textColourId, juce::Colours::lightgrey);
+        profileDescriptionLabel.setFont(juce::FontOptions(10.0f, juce::Font::bold));
+        addAndMakeVisible(profileDescriptionLabel);
+
+        profileDescriptionEditor.setMultiLine(true);
+        profileDescriptionEditor.setReturnKeyStartsNewLine(true);
+        profileDescriptionEditor.setText(
+            "Wide atmospheric guitars, controlled low-end, punchy drums, polished vocals and modern electronic textures. Inspired by the production aesthetics of Dayseeker, Bad Omens, Bring Me The Horizon, Wind Walkers, Sleep Theory and Sleep Token.",
+            juce::dontSendNotification);
+        profileDescriptionEditor.setColour(juce::TextEditor::backgroundColourId, juce::Colour(0xff171a28));
+        profileDescriptionEditor.setColour(juce::TextEditor::textColourId, juce::Colours::white);
+        profileDescriptionEditor.setColour(juce::TextEditor::outlineColourId, juce::Colour(0xff41465d));
+        addAndMakeVisible(profileDescriptionEditor);
+
+        saveButton.setButtonText("SAVE MASTER PROFILE");
+        saveButton.setEnabled(false);
+        saveButton.onClick = [this] { saveProfile(); };
+        addAndMakeVisible(saveButton);
+
         progressBar.setColour(juce::ProgressBar::backgroundColourId, juce::Colour(0xff171a28));
         progressBar.setColour(juce::ProgressBar::foregroundColourId, juce::Colour(0xff28c7d9));
         addAndMakeVisible(progressBar);
 
-        setSize(500, 560);
+        setSize(420, 685);
         startTimerHz(15);
     }
 
@@ -84,6 +115,8 @@ public:
     }
 
     std::function<void()> onClose;
+    std::function<bool(const ProfileAnalyzer::ProfileResult&, const juce::String&,
+        const juce::String&)> onSave;
 
     const ProfileAnalyzer::ProfileResult* getLastResult() const noexcept
     {
@@ -106,7 +139,7 @@ public:
         area.removeFromTop(8);
         descriptionLabel.setBounds(area.removeFromTop(42));
         area.removeFromTop(8);
-        fileList.setBounds(area.removeFromTop(220));
+        fileList.setBounds(area.removeFromTop(185));
         area.removeFromTop(8);
 
         auto fileButtons = area.removeFromTop(30);
@@ -116,13 +149,25 @@ public:
         fileButtons.removeFromLeft(8);
         closeButton.setBounds(fileButtons.removeFromLeft(92));
 
-        area.removeFromTop(12);
-        analyzeButton.setBounds(area.removeFromTop(34).removeFromLeft(210));
-        cancelButton.setBounds(240, analyzeButton.getY(), 150, 34);
+        area.removeFromTop(10);
+        auto analysisButtons = area.removeFromTop(34);
+        analyzeButton.setBounds(analysisButtons.removeFromLeft(210));
+        analysisButtons.removeFromLeft(10);
+        cancelButton.setBounds(analysisButtons.removeFromLeft(150));
         area.removeFromTop(8);
         progressBar.setBounds(area.removeFromTop(18));
         area.removeFromTop(8);
-        statusLabel.setBounds(area.removeFromTop(70));
+        statusLabel.setBounds(area.removeFromTop(52));
+        area.removeFromTop(8);
+        profileNameLabel.setBounds(area.removeFromTop(16));
+        area.removeFromTop(4);
+        profileNameEditor.setBounds(area.removeFromTop(28));
+        area.removeFromTop(6);
+        profileDescriptionLabel.setBounds(area.removeFromTop(16));
+        area.removeFromTop(4);
+        profileDescriptionEditor.setBounds(area.removeFromTop(42));
+        area.removeFromTop(8);
+        saveButton.setBounds(area.removeFromTop(32));
     }
 
 private:
@@ -246,6 +291,7 @@ private:
         }
 
         lastResult.reset();
+        saveButton.setEnabled(false);
         cancelRequested = std::make_shared<std::atomic<bool>>(false);
         progressValue = std::make_shared<std::atomic<float>>(0.0f);
         progressForDisplay = 0.0;
@@ -284,6 +330,7 @@ private:
         }
 
         lastResult = std::make_unique<ProfileAnalyzer::ProfileResult>(std::move(result));
+        saveButton.setEnabled(lastResult->isValid);
 
         int validCount = 0;
         for (const auto& track : lastResult->tracks)
@@ -299,6 +346,31 @@ private:
             summary += "\n• " + error;
 
         statusLabel.setText(summary, juce::dontSendNotification);
+    }
+
+    void saveProfile()
+    {
+        if (lastResult == nullptr || !lastResult->isValid)
+            return;
+
+        const auto name = profileNameEditor.getText().trim();
+        if (name.isEmpty())
+        {
+            statusLabel.setText("Enter a profile name before saving.", juce::dontSendNotification);
+            return;
+        }
+
+        if (onSave && onSave(*lastResult, name, profileDescriptionEditor.getText()))
+        {
+            statusLabel.setText("Profile saved and added to the Master profile list.",
+                juce::dontSendNotification);
+            saveButton.setEnabled(false);
+        }
+        else
+        {
+            statusLabel.setText("Could not save the profile. Check the name and available profile slots.",
+                juce::dontSendNotification);
+        }
     }
 
     void setFileControlsEnabled(bool enabled)
@@ -318,6 +390,11 @@ private:
     juce::Label titleLabel;
     juce::Label descriptionLabel;
     juce::Label statusLabel;
+    juce::Label profileNameLabel;
+    juce::Label profileDescriptionLabel;
+    juce::TextEditor profileNameEditor;
+    juce::TextEditor profileDescriptionEditor;
+    juce::TextButton saveButton;
     juce::ListBox fileList;
     juce::TextButton addButton;
     juce::TextButton removeButton;
