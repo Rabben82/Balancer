@@ -1,6 +1,7 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include <utility>
 #include "GainProcessor.h"
 #include "AudioAnalyzer.h"
 #include "ProfileAnalyzer.h"
