@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstddef>
+#include <utility>
 #include <cmath>
 #include <memory>
 #include <vector>
