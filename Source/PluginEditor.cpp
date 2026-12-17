@@ -185,7 +185,7 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 
 	stereoDiagnosticLabel.setJustificationType(juce::Justification::centred);
 	stereoDiagnosticLabel.setColour(juce::Label::textColourId, BalancerTheme::textMuted);
-	stereoDiagnosticLabel.setFont(juce::FontOptions(9.0f, juce::Font::bold));
+	stereoDiagnosticLabel.setFont(juce::FontOptions(7.5f, juce::Font::bold));
 	addAndMakeVisible(stereoDiagnosticLabel);
 	stereoDiagnosticLabel.setText("LEARN: WAITING  |  LOW: -- dB  |  HIGH: -- dB",
 		juce::dontSendNotification);
@@ -226,7 +226,7 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	tiltSlider.onValueChange();
 	outputSlider.onValueChange();
 
-	setSize(420, 685);
+	setSize(420, 710);
 	startTimerHz(30);
 }
 
@@ -402,12 +402,31 @@ void BalancerAudioProcessorEditor::timerCallback()
 	const float measuredHighDelta = engine.getMeasuredHighBandDeltaDb();
 	const bool hasMeasuredLowBand = engine.hasMeasuredLowBandSignal();
 	const bool hasMeasuredHighBand = engine.hasMeasuredHighBandSignal();
+	std::array<float, AudioAnalyzer::numBands> requestedEqDb{};
+	std::array<float, AudioAnalyzer::numBands> appliedEqDb{};
+	engine.copyMatchEqDiagnostics(requestedEqDb, appliedEqDb);
+
+	juce::String highEqLineA, highEqLineB;
+	for (int band = 24; band < AudioAnalyzer::numBands; ++band)
+	{
+		const float frequencyKhz = AudioAnalyzer::getBandCenterFrequency(band) / 1000.0f;
+		const juce::String entry = juce::String(frequencyKhz, 1) + "k "
+			+ signedDb(requestedEqDb[static_cast<size_t>(band)]) + "/"
+			+ signedDb(appliedEqDb[static_cast<size_t>(band)]);
+		if (band < 28)
+			highEqLineA += (highEqLineA.isEmpty() ? "" : " | ") + entry;
+		else
+			highEqLineB += (highEqLineB.isEmpty() ? "" : " | ") + entry;
+	}
+
 	stereoDiagnosticLabel.setText(
 		juce::String(hasStereoLearn ? "LEARN: READY" : "LEARN: WAITING")
 		+ " | LOW " + signedDb(lowCorrection)
 		+ " / BAND " + (hasMeasuredLowBand ? signedDb(measuredLowDelta) : juce::String("--"))
 		+ " | HIGH " + signedDb(highCorrection)
-		+ " / BAND " + (hasMeasuredHighBand ? signedDb(measuredHighDelta) : juce::String("--")),
+		+ " / BAND " + (hasMeasuredHighBand ? signedDb(measuredHighDelta) : juce::String("--"))
+		+ "\\nEQ REQ/APPLIED: " + highEqLineA
+		+ "\\nEQ REQ/APPLIED: " + highEqLineB,
 		juce::dontSendNotification);
 
 	// Läs riktiga realtidsnivåer (IN och OUT) samt Auto Gain-kompensation från BalancerEngine
@@ -764,7 +783,7 @@ void BalancerAudioProcessorEditor::resized()
 
 	headerArea = area.removeFromTop(54);
 	profileArea = area.removeFromTop(144);
-	mainArea = area.removeFromTop(328);
+	mainArea = area.removeFromTop(353);
 	bottomArea = area.removeFromTop(132);
 	footerArea = area;
 
@@ -803,7 +822,7 @@ void BalancerAudioProcessorEditor::resized()
 	int stereoSize = 66;
 	stereoMatchSlider.setBounds((getWidth() - stereoSize) / 2, matchSlider.getBottom() + 58, stereoSize, stereoSize);
 	stereoMatchValueLabel.setBounds((getWidth() - 60) / 2, stereoMatchSlider.getBottom() - 4, 60, 15);
-	stereoDiagnosticLabel.setBounds(12, stereoMatchSlider.getBottom() + 13, getWidth() - 24, 16);
+	stereoDiagnosticLabel.setBounds(8, stereoMatchSlider.getBottom() + 9, getWidth() - 16, 42);
 
 	// Nedre kontroller: TILT, AUTO GAIN, OUTPUT
 	int sideKnobSize = 72;
