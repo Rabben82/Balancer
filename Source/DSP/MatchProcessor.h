@@ -125,6 +125,17 @@ public:
     bool hasMeasuredLowBandSignal() const noexcept { return diagnosticHasLowBandSignal.load(std::memory_order_relaxed); }
     bool hasMeasuredHighBandSignal() const noexcept { return diagnosticHasHighBandSignal.load(std::memory_order_relaxed); }
 
+    void copyMatchEqDiagnostics(std::array<float, numBands>& requestedDb,
+                                std::array<float, numBands>& appliedDb) const noexcept
+    {
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            requestedDb[index] = diagnosticRequestedMidGainDb[index].load(std::memory_order_relaxed);
+            appliedDb[index] = diagnosticAppliedMidResponseDb[index].load(std::memory_order_relaxed);
+        }
+    }
+
     void prepare(double newSampleRate, int /*maxBlockSize*/, int /*numChannels*/)
     {
         sampleRate = newSampleRate > 0.0 ? newSampleRate : 44100.0;
@@ -290,6 +301,7 @@ public:
             }
 
             targetMidGainDb[idx] = targetMid;
+            diagnosticRequestedMidGainDb[idx].store(targetMid, std::memory_order_relaxed);
         }
 
         // Solve the 2x2 least-squares system:
@@ -443,6 +455,23 @@ private:
                                     bandQ, smoothedMidGainDb[idx]);
         }
 
+        // Measure the combined response of the complete cascaded Mid EQ at
+        // every profile-band center. This is diagnostic only; no audio is changed.
+        for (int probeBand = 0; probeBand < numBands; ++probeBand)
+        {
+            const auto probeIndex = static_cast<size_t>(probeBand);
+            const double safeFrequency = juce::jlimit(
+                10.0, sampleRate * 0.45, static_cast<double>(centerFreqs[probeIndex]));
+            const float omega = static_cast<float>(
+                2.0 * juce::MathConstants<double>::pi * safeFrequency / sampleRate);
+            float combinedResponseDb = 0.0f;
+            for (int filterBand = 0; filterBand < numBands; ++filterBand)
+                combinedResponseDb += midFilters[static_cast<size_t>(filterBand)].getMagnitudeDb(omega);
+
+            diagnosticAppliedMidResponseDb[probeIndex].store(
+                combinedResponseDb, std::memory_order_relaxed);
+        }
+
         if (immediate)
         {
             smoothedSideLowGainDb = targetSideLowGainDb;
@@ -501,6 +530,8 @@ private:
 
     std::array<float, numBands> targetMidGainDb{};
     std::array<float, numBands> smoothedMidGainDb{};
+    std::array<std::atomic<float>, numBands> diagnosticRequestedMidGainDb{};
+    std::array<std::atomic<float>, numBands> diagnosticAppliedMidResponseDb{};
     float targetSideLowGainDb = 0.0f;
     float targetSideHighGainDb = 0.0f;
     float smoothedSideLowGainDb = 0.0f;
