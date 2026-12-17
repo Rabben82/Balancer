@@ -24,7 +24,7 @@ public:
     static constexpr int fftOrder = AudioAnalyzer::fftOrder + 3;
     static constexpr int fftSize = 1 << fftOrder;
     static constexpr int hopSize = fftSize / 2;
-    static constexpr int numBins = AudioAnalyzer::numBins;
+    static constexpr int numBins = fftSize / 2;
 
     struct TrackResult
     {
