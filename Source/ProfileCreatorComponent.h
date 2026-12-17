@@ -21,7 +21,7 @@ public:
         addAndMakeVisible(titleLabel);
 
         descriptionLabel.setText(
-            "Build a reference profile from multiple full-length audio files. "
+            "Build a Master reference profile from multiple full-length audio files. "
             "Files are analyzed locally and are not copied into the profile.",
             juce::dontSendNotification);
         descriptionLabel.setJustificationType(juce::Justification::topLeft);
@@ -60,7 +60,7 @@ public:
         };
         addAndMakeVisible(closeButton);
 
-        statusLabel.setText("Add at least two stereo reference tracks to begin.",
+        statusLabel.setText("Add at least two reference tracks to begin.",
             juce::dontSendNotification);
         statusLabel.setColour(juce::Label::textColourId, juce::Colours::lightgrey);
         statusLabel.setFont(juce::FontOptions(11.5f));
