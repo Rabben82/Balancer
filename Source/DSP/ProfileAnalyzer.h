@@ -4,6 +4,7 @@
 #include "AudioAnalyzer.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <vector>
@@ -36,11 +37,14 @@ public:
         std::vector<TrackResult> tracks;
         std::vector<juce::String> errors;
         bool isValid = false;
+        bool wasCancelled = false;
     };
 
     // Each file is analyzed independently. The final median gives every track
     // equal weight, regardless of duration or loudness.
-    static ProfileResult analyzeFiles(const juce::Array<juce::File>& files)
+    static ProfileResult analyzeFiles(const juce::Array<juce::File>& files,
+        std::atomic<bool>* cancelRequested = nullptr,
+        std::atomic<float>* progress = nullptr)
     {
         ProfileResult result;
         juce::AudioFormatManager formats;
@@ -49,15 +53,32 @@ public:
         std::vector<TrackResult> validTracks;
         validTracks.reserve(static_cast<size_t>(files.size()));
 
-        for (const auto& file : files)
+        for (int fileIndex = 0; fileIndex < files.size(); ++fileIndex)
         {
-            auto track = analyzeFile(file, formats);
+            if (cancelRequested != nullptr && cancelRequested->load(std::memory_order_acquire))
+            {
+                result.wasCancelled = true;
+                return result;
+            }
+
+            const auto& file = files.getReference(fileIndex);
+            auto track = analyzeFile(file, formats, cancelRequested, progress,
+                static_cast<float>(fileIndex) / static_cast<float>(juce::jmax(1, files.size())),
+                1.0f / static_cast<float>(juce::jmax(1, files.size())));
             if (track.isValid)
                 validTracks.push_back(track);
             else
                 result.errors.push_back(file.getFileName() + ": " + track.error);
 
             result.tracks.push_back(std::move(track));
+            if (progress != nullptr)
+                progress->store(static_cast<float>(fileIndex + 1) / static_cast<float>(juce::jmax(1, files.size())), std::memory_order_release);
+        }
+
+        if (cancelRequested != nullptr && cancelRequested->load(std::memory_order_acquire))
+        {
+            result.wasCancelled = true;
+            return result;
         }
 
         if (validTracks.size() < 2)
@@ -89,6 +110,8 @@ public:
         }
 
         result.isValid = true;
+        if (progress != nullptr)
+            progress->store(1.0f, std::memory_order_release);
         return result;
     }
 
@@ -114,7 +137,11 @@ private:
     }
 
     static TrackResult analyzeFile(const juce::File& file,
-        juce::AudioFormatManager& formats)
+        juce::AudioFormatManager& formats,
+        std::atomic<bool>* cancelRequested,
+        std::atomic<float>* progress,
+        float progressBase,
+        float progressSpan)
     {
         TrackResult result;
         result.fileName = file.getFileName();
@@ -201,6 +228,19 @@ private:
             startSample + fftSize <= totalSamples;
             startSample += hopSize)
         {
+            if (cancelRequested != nullptr && cancelRequested->load(std::memory_order_acquire))
+            {
+                result.error = "Analysis cancelled.";
+                return result;
+            }
+
+            if (progress != nullptr)
+            {
+                const float fileProgress = static_cast<float>(startSample) /
+                    static_cast<float>(juce::jmax<int64>(1, totalSamples));
+                progress->store(progressBase + progressSpan * fileProgress, std::memory_order_release);
+            }
+
             frameBuffer.clear();
             if (!reader->read(&frameBuffer, 0, fftSize, startSample, true,
                 channelsToRead > 1))
