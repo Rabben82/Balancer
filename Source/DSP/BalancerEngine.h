@@ -112,6 +112,12 @@ public:
 	bool hasMeasuredLowBandSignal() const noexcept { return matchProcessor.hasMeasuredLowBandSignal(); }
 	bool hasMeasuredHighBandSignal() const noexcept { return matchProcessor.hasMeasuredHighBandSignal(); }
 
+    void copyMatchEqDiagnostics(std::array<float, AudioAnalyzer::numBands>& requestedDb,
+                                std::array<float, AudioAnalyzer::numBands>& appliedDb) const noexcept
+    {
+        matchProcessor.copyMatchEqDiagnostics(requestedDb, appliedDb);
+    }
+
 	// Mätare & Auto Gain-status till UI
 	float getInputLevelL() const noexcept { return gainProcessor.getInputLevelL(); }
 	float getInputLevelR() const noexcept { return gainProcessor.getInputLevelR(); }

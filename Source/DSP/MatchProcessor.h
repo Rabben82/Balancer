@@ -125,6 +125,17 @@ public:
     bool hasMeasuredLowBandSignal() const noexcept { return diagnosticHasLowBandSignal.load(std::memory_order_relaxed); }
     bool hasMeasuredHighBandSignal() const noexcept { return diagnosticHasHighBandSignal.load(std::memory_order_relaxed); }
 
+    void copyMatchEqDiagnostics(std::array<float, numBands>& requestedDb,
+                                std::array<float, numBands>& appliedDb) const noexcept
+    {
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            requestedDb[index] = diagnosticRequestedMidGainDb[index].load(std::memory_order_relaxed);
+            appliedDb[index] = diagnosticAppliedMidResponseDb[index].load(std::memory_order_relaxed);
+        }
+    }
+
     void prepare(double newSampleRate, int /*maxBlockSize*/, int /*numChannels*/)
     {
         sampleRate = newSampleRate > 0.0 ? newSampleRate : 44100.0;
@@ -139,6 +150,8 @@ public:
             bandCosOmega[idx] = static_cast<float>(std::cos(omega));
             bandSinOmega[idx] = static_cast<float>(std::sin(omega));
             targetMidGainDb[idx] = smoothedMidGainDb[idx] = 0.0f;
+            diagnosticRequestedMidGainDb[idx].store(0.0f, std::memory_order_relaxed);
+            diagnosticAppliedMidResponseDb[idx].store(0.0f, std::memory_order_relaxed);
         }
 
         const auto makeOmega = [this](double frequency, float& cosine, float& sine)
@@ -207,9 +220,14 @@ public:
         tiltHighSide.reset();
 
         smoothedMidGainDb.fill(0.0f);
+        for (auto& value : diagnosticRequestedMidGainDb)
+            value.store(0.0f, std::memory_order_relaxed);
+        for (auto& value : diagnosticAppliedMidResponseDb)
+            value.store(0.0f, std::memory_order_relaxed);
         smoothedSideLowGainDb = smoothedSideHighGainDb = 0.0f;
         targetSideLowGainDb = targetSideHighGainDb = 0.0f;
         samplesUntilUpdate = 0;
+        diagnosticUpdateCounter = 0;
         currentTiltDb = 0.0f;
         diagnosticMeasuredLowDeltaDb.store(0.0f, std::memory_order_relaxed);
         diagnosticMeasuredHighDeltaDb.store(0.0f, std::memory_order_relaxed);
@@ -290,6 +308,7 @@ public:
             }
 
             targetMidGainDb[idx] = targetMid;
+            diagnosticRequestedMidGainDb[idx].store(targetMid, std::memory_order_relaxed);
         }
 
         // Solve the 2x2 least-squares system:
@@ -443,6 +462,27 @@ private:
                                     bandQ, smoothedMidGainDb[idx]);
         }
 
+        // Refresh the diagnostic response at roughly 10 Hz. The calculation
+        // is intentionally throttled so it has negligible impact on the audio thread.
+        if (immediate || --diagnosticUpdateCounter <= 0)
+        {
+            diagnosticUpdateCounter = 70;
+            for (int probeBand = 0; probeBand < numBands; ++probeBand)
+            {
+                const auto probeIndex = static_cast<size_t>(probeBand);
+                const double safeFrequency = juce::jlimit(
+                    10.0, sampleRate * 0.45, static_cast<double>(centerFreqs[probeIndex]));
+                const float omega = static_cast<float>(
+                    2.0 * juce::MathConstants<double>::pi * safeFrequency / sampleRate);
+                float combinedResponseDb = 0.0f;
+                for (int filterBand = 0; filterBand < numBands; ++filterBand)
+                    combinedResponseDb += midFilters[static_cast<size_t>(filterBand)].getMagnitudeDb(omega);
+
+                diagnosticAppliedMidResponseDb[probeIndex].store(
+                    combinedResponseDb, std::memory_order_relaxed);
+            }
+        }
+
         if (immediate)
         {
             smoothedSideLowGainDb = targetSideLowGainDb;
@@ -473,6 +513,7 @@ private:
 
     double sampleRate = 44100.0;
     int samplesUntilUpdate = 0;
+    int diagnosticUpdateCounter = 0;
     float coeffSmoothingAlpha = 0.18f;
     float currentTiltDb = 0.0f;
 
@@ -501,6 +542,8 @@ private:
 
     std::array<float, numBands> targetMidGainDb{};
     std::array<float, numBands> smoothedMidGainDb{};
+    std::array<std::atomic<float>, numBands> diagnosticRequestedMidGainDb{};
+    std::array<std::atomic<float>, numBands> diagnosticAppliedMidResponseDb{};
     float targetSideLowGainDb = 0.0f;
     float targetSideHighGainDb = 0.0f;
     float smoothedSideLowGainDb = 0.0f;

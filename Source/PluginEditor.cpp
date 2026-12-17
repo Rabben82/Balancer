@@ -185,7 +185,7 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 
 	stereoDiagnosticLabel.setJustificationType(juce::Justification::centred);
 	stereoDiagnosticLabel.setColour(juce::Label::textColourId, BalancerTheme::textMuted);
-	stereoDiagnosticLabel.setFont(juce::FontOptions(9.0f, juce::Font::bold));
+	stereoDiagnosticLabel.setFont(juce::FontOptions(7.5f, juce::Font::bold));
 	addAndMakeVisible(stereoDiagnosticLabel);
 	stereoDiagnosticLabel.setText("LEARN: WAITING  |  LOW: -- dB  |  HIGH: -- dB",
 		juce::dontSendNotification);
@@ -226,7 +226,7 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	tiltSlider.onValueChange();
 	outputSlider.onValueChange();
 
-	setSize(420, 685);
+	setSize(420, 772);
 	startTimerHz(30);
 }
 
@@ -402,12 +402,38 @@ void BalancerAudioProcessorEditor::timerCallback()
 	const float measuredHighDelta = engine.getMeasuredHighBandDeltaDb();
 	const bool hasMeasuredLowBand = engine.hasMeasuredLowBandSignal();
 	const bool hasMeasuredHighBand = engine.hasMeasuredHighBandSignal();
+	std::array<float, AudioAnalyzer::numBands> requestedEqDb{};
+	std::array<float, AudioAnalyzer::numBands> appliedEqDb{};
+	engine.copyMatchEqDiagnostics(requestedEqDb, appliedEqDb);
+
+	// Visa samtliga 32 EQ-band i åtta kompakta rader (fyra band per rad).
+	// Varje värde visas som REQ/APPLIED så vi kan jämföra önskad och beräknad respons.
+	juce::String eqDiagnosticLines;
+	for (int row = 0; row < 8; ++row)
+	{
+		juce::String line;
+		for (int column = 0; column < 4; ++column)
+		{
+			const int band = row * 4 + column;
+			const float frequencyKhz = AudioAnalyzer::getBandCenterFrequency(band) / 1000.0f;
+			const juce::String frequencyLabel = frequencyKhz >= 1.0f
+				? juce::String(frequencyKhz, 1) + "k"
+				: juce::String(juce::roundToInt(frequencyKhz * 1000.0f)) + "Hz";
+			const juce::String entry = frequencyLabel + " "
+				+ signedDb(requestedEqDb[static_cast<size_t>(band)]) + "/"
+				+ signedDb(appliedEqDb[static_cast<size_t>(band)]);
+			line += (line.isEmpty() ? "" : " | ") + entry;
+		}
+		eqDiagnosticLines += (eqDiagnosticLines.isEmpty() ? "" : "\n") + line;
+	}
+
 	stereoDiagnosticLabel.setText(
 		juce::String(hasStereoLearn ? "LEARN: READY" : "LEARN: WAITING")
 		+ " | LOW " + signedDb(lowCorrection)
 		+ " / BAND " + (hasMeasuredLowBand ? signedDb(measuredLowDelta) : juce::String("--"))
 		+ " | HIGH " + signedDb(highCorrection)
-		+ " / BAND " + (hasMeasuredHighBand ? signedDb(measuredHighDelta) : juce::String("--")),
+		+ " / BAND " + (hasMeasuredHighBand ? signedDb(measuredHighDelta) : juce::String("--"))
+		+ "\nREQ/APPLIED (dB):\n" + eqDiagnosticLines,
 		juce::dontSendNotification);
 
 	// Läs riktiga realtidsnivåer (IN och OUT) samt Auto Gain-kompensation från BalancerEngine
@@ -764,7 +790,7 @@ void BalancerAudioProcessorEditor::resized()
 
 	headerArea = area.removeFromTop(54);
 	profileArea = area.removeFromTop(144);
-	mainArea = area.removeFromTop(328);
+	mainArea = area.removeFromTop(415);
 	bottomArea = area.removeFromTop(132);
 	footerArea = area;
 
@@ -803,7 +829,7 @@ void BalancerAudioProcessorEditor::resized()
 	int stereoSize = 66;
 	stereoMatchSlider.setBounds((getWidth() - stereoSize) / 2, matchSlider.getBottom() + 58, stereoSize, stereoSize);
 	stereoMatchValueLabel.setBounds((getWidth() - 60) / 2, stereoMatchSlider.getBottom() - 4, 60, 15);
-	stereoDiagnosticLabel.setBounds(12, stereoMatchSlider.getBottom() + 13, getWidth() - 24, 16);
+	stereoDiagnosticLabel.setBounds(8, stereoMatchSlider.getBottom() + 9, getWidth() - 16, 112);
 
 	// Nedre kontroller: TILT, AUTO GAIN, OUTPUT
 	int sideKnobSize = 72;
