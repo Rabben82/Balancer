@@ -3,7 +3,9 @@
 #include <JuceHeader.h>
 #include "DSP/ProfileAnalyzer.h"
 #include <atomic>
+#include <functional>
 #include <memory>
+#include <utility>
 
 class ProfileCreatorComponent final : public juce::Component,
     private juce::ListBoxModel,
@@ -290,7 +292,7 @@ private:
 
         juce::String summary = lastResult->isValid
             ? "Analysis complete: " + juce::String(validCount) + " of "
-                + juce::String(lastResult->tracks.size()) + " tracks accepted."
+                + juce::String(static_cast<int>(lastResult->tracks.size())) + " tracks accepted."
             : "Analysis could not create a profile. At least two valid tracks are required.";
 
         for (const auto& error : lastResult->errors)
