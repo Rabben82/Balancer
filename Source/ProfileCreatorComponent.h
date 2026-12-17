@@ -273,6 +273,9 @@ private:
                         safeThis->referenceFiles.add(file);
                 }
 
+                if (!chooser.getResults().isEmpty())
+                    safeThis->clearAnalysisResult();
+
                 safeThis->fileList.updateContent();
                 safeThis->statusLabel.setText(
                     juce::String(safeThis->referenceFiles.size()) + " reference file(s) selected.",
@@ -290,11 +293,25 @@ private:
         for (int i = selectedRows.size(); --i >= 0;)
             referenceFiles.remove(selectedRows[i]);
 
+        if (selectedRows.size() > 0)
+            clearAnalysisResult();
+
         fileList.deselectAllRows();
         fileList.updateContent();
         statusLabel.setText(
             juce::String(referenceFiles.size()) + " reference file(s) selected.",
             juce::dontSendNotification);
+    }
+
+    void clearAnalysisResult()
+    {
+        lastResult.reset();
+        showAnalysisCharts = false;
+        fileList.setVisible(true);
+        viewButton.setEnabled(false);
+        viewButton.setButtonText("VIEW CURVES");
+        saveButton.setEnabled(false);
+        repaint();
     }
 
     void startAnalysis()
