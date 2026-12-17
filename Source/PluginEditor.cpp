@@ -107,6 +107,23 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	{
 		profileCreatorComponent.setVisible(false);
 	};
+	profileCreatorComponent.onSave = [this](const ProfileAnalyzer::ProfileResult& result,
+		const juce::String& name, const juce::String& description)
+	{
+		auto& engine = audioProcessor.getEngine();
+		if (!engine.addUserProfile(name, description, result.midDb, result.sideDb))
+			return false;
+
+		isMasterMode = true;
+		audioProcessor.setMasterMode(true);
+		trackModeButton.setToggleState(false, juce::dontSendNotification);
+		masterModeButton.setToggleState(true, juce::dontSendNotification);
+		updateProfileList();
+		const int newProfileIndex = engine.getProfileCount(true) - 1;
+		profileComboBox.setSelectedItemIndex(newProfileIndex, juce::dontSendNotification);
+		audioProcessor.setProfileIndex(newProfileIndex);
+		return true;
+	};
 	addChildComponent(profileCreatorComponent);
 
 	// --- SLIDERS & ATTACHMENTS ---
@@ -205,26 +222,13 @@ void BalancerAudioProcessorEditor::updateProfileList()
 {
 	profileComboBox.clear(juce::dontSendNotification);
 
-	if (!isMasterMode)
-	{
-		profileComboBox.addItem("Modern Pop - Male Vocal", 1);
-		profileComboBox.addItem("Modern Pop - Female Vocal", 2);
-		profileComboBox.addItem("Intimate R&B Vocal", 3);
-		profileComboBox.addItem("Punchy Rap / Trap Lead", 4);
-		profileComboBox.addItem("Acoustic Guitar - Warm", 5);
-		profileComboBox.addItem("Snare Drum - Modern Rock", 6);
-		profileComboBox.addItem("Rock Guitars - Mono Low End", 7);
-	}
-	else
-	{
-		profileComboBox.addItem("Modern Pop - Streaming Master", 1);
-		profileComboBox.addItem("Hip-Hop / Trap - Heavy Low", 2);
-		profileComboBox.addItem("Melodic House / Techno", 3);
-		profileComboBox.addItem("Indie / Alternative Rock", 4);
-		profileComboBox.addItem("Acoustic / Singer-Songwriter", 5);
-	}
+	const auto& engine = audioProcessor.getEngine();
+	const int profileCount = engine.getProfileCount(isMasterMode);
+	for (int index = 0; index < profileCount; ++index)
+		profileComboBox.addItem(engine.getProfileName(isMasterMode, index), index + 1);
 
-	profileComboBox.setSelectedId(1, juce::dontSendNotification);
+	if (profileCount > 0)
+		profileComboBox.setSelectedId(1, juce::dontSendNotification);
 }
 
 void BalancerAudioProcessorEditor::handleLearnClicked()
