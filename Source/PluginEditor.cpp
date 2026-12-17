@@ -100,6 +100,15 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	learnButton.onClick = [this] { handleLearnClicked(); };
 	addAndMakeVisible(learnButton);
 
+	profileCreatorButton.onClick = [this] { handleProfileCreatorClicked(); };
+	addAndMakeVisible(profileCreatorButton);
+
+	profileCreatorComponent.onClose = [this]
+	{
+		profileCreatorComponent.setVisible(false);
+	};
+	addChildComponent(profileCreatorComponent);
+
 	// --- SLIDERS & ATTACHMENTS ---
 	auto setupKnob = [this](juce::Slider& slider, bool isBipolar, double defaultValue)
 		{
@@ -240,6 +249,13 @@ void BalancerAudioProcessorEditor::handleLearnClicked()
 
 	learnButton.getProperties().set("isLearning", engine.isLearning());
 	repaint();
+}
+
+void BalancerAudioProcessorEditor::handleProfileCreatorClicked()
+{
+	profileCreatorComponent.setBounds(getLocalBounds());
+	profileCreatorComponent.setVisible(true);
+	profileCreatorComponent.toFront(true);
 }
 
 void BalancerAudioProcessorEditor::handleABClicked()
@@ -750,7 +766,11 @@ void BalancerAudioProcessorEditor::resized()
 		nextProfileButton.getX() - prevProfileButton.getRight() - 12, 28);
 
 	// Learn-knapp
-	learnButton.setBounds(profileArea.withSizeKeepingCentre(236, 40).translated(0, 38));
+	const int creatorButtonY = profileArea.withSizeKeepingCentre(236, 40).translated(0, 38).getY();
+	const int buttonGroupX = (getWidth() - 300) / 2;
+	learnButton.setBounds(buttonGroupX, creatorButtonY, 146, 40);
+	profileCreatorButton.setBounds(buttonGroupX + 156, creatorButtonY, 144, 40);
+	profileCreatorComponent.setBounds(getLocalBounds());
 
 	// Huvudratt: MATCH
 	int matchSize = 152;
