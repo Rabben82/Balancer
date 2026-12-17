@@ -101,25 +101,26 @@ public:
     {
         auto area = getLocalBounds().reduced(20);
         titleLabel.setBounds(area.removeFromTop(34));
-        area.removeFromTop(10);
-        descriptionLabel.setBounds(area.removeFromTop(48));
-        area.removeFromTop(12);
-        fileList.setBounds(area.removeFromTop(280));
-        area.removeFromTop(10);
+        area.removeFromTop(8);
+        descriptionLabel.setBounds(area.removeFromTop(42));
+        area.removeFromTop(8);
+        fileList.setBounds(area.removeFromTop(220));
+        area.removeFromTop(8);
 
         auto fileButtons = area.removeFromTop(30);
         addButton.setBounds(fileButtons.removeFromLeft(112));
         fileButtons.removeFromLeft(8);
         removeButton.setBounds(fileButtons.removeFromLeft(156));
+        fileButtons.removeFromLeft(8);
+        closeButton.setBounds(fileButtons.removeFromLeft(92));
 
-        area.removeFromTop(14);
+        area.removeFromTop(12);
         analyzeButton.setBounds(area.removeFromTop(34).removeFromLeft(210));
         cancelButton.setBounds(240, analyzeButton.getY(), 150, 34);
-        area.removeFromTop(10);
+        area.removeFromTop(8);
         progressBar.setBounds(area.removeFromTop(18));
         area.removeFromTop(8);
         statusLabel.setBounds(area.removeFromTop(70));
-        closeButton.setBounds(getWidth() - 112, getHeight() - 54, 92, 30);
     }
 
 private:
@@ -189,27 +190,31 @@ private:
             "Choose reference audio files", juce::File{},
             "*.wav;*.aif;*.aiff;*.flac;*.ogg");
 
+        juce::Component::SafePointer<ProfileCreatorComponent> safeThis(this);
         fileChooser->launchAsync(
             juce::FileBrowserComponent::openMode
             | juce::FileBrowserComponent::canSelectFiles
             | juce::FileBrowserComponent::canSelectMultipleItems,
-            [this](const juce::FileChooser& chooser)
+            [safeThis](const juce::FileChooser& chooser)
             {
+                if (safeThis == nullptr)
+                    return;
+
                 for (const auto& file : chooser.getResults())
                 {
                     bool alreadyAdded = false;
-                    for (const auto& existing : referenceFiles)
+                    for (const auto& existing : safeThis->referenceFiles)
                         alreadyAdded = alreadyAdded || existing == file;
 
                     if (!alreadyAdded)
-                        referenceFiles.add(file);
+                        safeThis->referenceFiles.add(file);
                 }
 
-                fileList.updateContent();
-                statusLabel.setText(
-                    juce::String(referenceFiles.size()) + " reference file(s) selected.",
+                safeThis->fileList.updateContent();
+                safeThis->statusLabel.setText(
+                    juce::String(safeThis->referenceFiles.size()) + " reference file(s) selected.",
                     juce::dontSendNotification);
-                fileChooser.reset();
+                safeThis->fileChooser.reset();
             });
     }
 
