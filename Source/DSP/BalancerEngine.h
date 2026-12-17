@@ -3,6 +3,7 @@
 #include <JuceHeader.h>
 #include "GainProcessor.h"
 #include "AudioAnalyzer.h"
+#include "ProfileAnalyzer.h"
 #include "ProfileManager.h"
 #include "MatchProcessor.h"
 
