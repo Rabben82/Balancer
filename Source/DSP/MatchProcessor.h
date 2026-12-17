@@ -150,6 +150,8 @@ public:
             bandCosOmega[idx] = static_cast<float>(std::cos(omega));
             bandSinOmega[idx] = static_cast<float>(std::sin(omega));
             targetMidGainDb[idx] = smoothedMidGainDb[idx] = 0.0f;
+            diagnosticRequestedMidGainDb[idx].store(0.0f, std::memory_order_relaxed);
+            diagnosticAppliedMidResponseDb[idx].store(0.0f, std::memory_order_relaxed);
         }
 
         const auto makeOmega = [this](double frequency, float& cosine, float& sine)
@@ -218,6 +220,10 @@ public:
         tiltHighSide.reset();
 
         smoothedMidGainDb.fill(0.0f);
+        for (auto& value : diagnosticRequestedMidGainDb)
+            value.store(0.0f, std::memory_order_relaxed);
+        for (auto& value : diagnosticAppliedMidResponseDb)
+            value.store(0.0f, std::memory_order_relaxed);
         smoothedSideLowGainDb = smoothedSideHighGainDb = 0.0f;
         targetSideLowGainDb = targetSideHighGainDb = 0.0f;
         samplesUntilUpdate = 0;
