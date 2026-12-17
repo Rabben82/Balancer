@@ -3,6 +3,7 @@
 #include <JuceHeader.h>
 #include "PluginProcessor.h"
 #include "BalancerLookAndFeel.h"
+#include "ProfileCreatorComponent.h"
 
 class BalancerAudioProcessorEditor : public juce::AudioProcessorEditor,
 	private juce::Timer
@@ -19,6 +20,7 @@ private:
 	void timerCallback() override;
 	void updateProfileList();
 	void handleLearnClicked();
+	void handleProfileCreatorClicked();
 	void handleABClicked();
 	void handleBypassClicked();
 
@@ -36,6 +38,8 @@ private:
 	juce::TextButton prevProfileButton{ "<" };
 	juce::TextButton nextProfileButton{ ">" };
 	juce::TextButton learnButton{ "" };
+	juce::TextButton profileCreatorButton{ "PROFILE CREATOR" };
+	ProfileCreatorComponent profileCreatorComponent;
 
 	// Huvudrattar
 	juce::Slider matchSlider;

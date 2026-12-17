@@ -100,6 +100,50 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	learnButton.onClick = [this] { handleLearnClicked(); };
 	addAndMakeVisible(learnButton);
 
+	profileCreatorButton.onClick = [this] { handleProfileCreatorClicked(); };
+	addAndMakeVisible(profileCreatorButton);
+
+	profileCreatorComponent.onClose = [this]
+	{
+		profileCreatorComponent.setVisible(false);
+	};
+	profileCreatorComponent.onSave = [this](const ProfileAnalyzer::ProfileResult& result,
+		const juce::String& name, const juce::String& description)
+	{
+		auto& engine = audioProcessor.getEngine();
+		juce::StringArray acceptedTrackNames;
+		juce::StringArray skippedTrackDetails;
+		int analyzedFrames = 0;
+		for (const auto& track : result.tracks)
+		{
+			if (track.isValid)
+			{
+				acceptedTrackNames.add(track.fileName);
+				analyzedFrames += track.analyzedFrames;
+			}
+			else
+			{
+				skippedTrackDetails.add(track.fileName + ": " + track.error);
+			}
+		}
+
+		if (!engine.addUserProfile(name, description, result.midDb, result.sideDb,
+			acceptedTrackNames, skippedTrackDetails, analyzedFrames,
+			static_cast<int>(result.tracks.size())))
+			return false;
+
+		isMasterMode = true;
+		audioProcessor.setMasterMode(true);
+		trackModeButton.setToggleState(false, juce::dontSendNotification);
+		masterModeButton.setToggleState(true, juce::dontSendNotification);
+		updateProfileList();
+		const int newProfileIndex = engine.getProfileCount(true) - 1;
+		profileComboBox.setSelectedItemIndex(newProfileIndex, juce::dontSendNotification);
+		audioProcessor.setProfileIndex(newProfileIndex);
+		return true;
+	};
+	addChildComponent(profileCreatorComponent);
+
 	// --- SLIDERS & ATTACHMENTS ---
 	auto setupKnob = [this](juce::Slider& slider, bool isBipolar, double defaultValue)
 		{
@@ -196,26 +240,13 @@ void BalancerAudioProcessorEditor::updateProfileList()
 {
 	profileComboBox.clear(juce::dontSendNotification);
 
-	if (!isMasterMode)
-	{
-		profileComboBox.addItem("Modern Pop - Male Vocal", 1);
-		profileComboBox.addItem("Modern Pop - Female Vocal", 2);
-		profileComboBox.addItem("Intimate R&B Vocal", 3);
-		profileComboBox.addItem("Punchy Rap / Trap Lead", 4);
-		profileComboBox.addItem("Acoustic Guitar - Warm", 5);
-		profileComboBox.addItem("Snare Drum - Modern Rock", 6);
-		profileComboBox.addItem("Rock Guitars - Mono Low End", 7);
-	}
-	else
-	{
-		profileComboBox.addItem("Modern Pop - Streaming Master", 1);
-		profileComboBox.addItem("Hip-Hop / Trap - Heavy Low", 2);
-		profileComboBox.addItem("Melodic House / Techno", 3);
-		profileComboBox.addItem("Indie / Alternative Rock", 4);
-		profileComboBox.addItem("Acoustic / Singer-Songwriter", 5);
-	}
+	const auto& engine = audioProcessor.getEngine();
+	const int profileCount = engine.getProfileCount(isMasterMode);
+	for (int index = 0; index < profileCount; ++index)
+		profileComboBox.addItem(engine.getProfileName(isMasterMode, index), index + 1);
 
-	profileComboBox.setSelectedId(1, juce::dontSendNotification);
+	if (profileCount > 0)
+		profileComboBox.setSelectedId(1, juce::dontSendNotification);
 }
 
 void BalancerAudioProcessorEditor::handleLearnClicked()
@@ -240,6 +271,13 @@ void BalancerAudioProcessorEditor::handleLearnClicked()
 
 	learnButton.getProperties().set("isLearning", engine.isLearning());
 	repaint();
+}
+
+void BalancerAudioProcessorEditor::handleProfileCreatorClicked()
+{
+	profileCreatorComponent.setBounds(getLocalBounds());
+	profileCreatorComponent.setVisible(true);
+	profileCreatorComponent.toFront(true);
 }
 
 void BalancerAudioProcessorEditor::handleABClicked()
@@ -750,7 +788,11 @@ void BalancerAudioProcessorEditor::resized()
 		nextProfileButton.getX() - prevProfileButton.getRight() - 12, 28);
 
 	// Learn-knapp
-	learnButton.setBounds(profileArea.withSizeKeepingCentre(236, 40).translated(0, 38));
+	const int creatorButtonY = profileArea.withSizeKeepingCentre(236, 40).translated(0, 38).getY();
+	const int buttonGroupX = (getWidth() - 300) / 2;
+	learnButton.setBounds(buttonGroupX, creatorButtonY, 146, 40);
+	profileCreatorButton.setBounds(buttonGroupX + 156, creatorButtonY, 144, 40);
+	profileCreatorComponent.setBounds(getLocalBounds());
 
 	// Huvudratt: MATCH
 	int matchSize = 152;

@@ -1,8 +1,10 @@
 #pragma once
 
 #include <JuceHeader.h>
+#include <utility>
 #include "GainProcessor.h"
 #include "AudioAnalyzer.h"
+#include "ProfileAnalyzer.h"
 #include "ProfileManager.h"
 #include "MatchProcessor.h"
 
@@ -74,7 +76,29 @@ public:
 	AudioAnalyzer::LearnResult getLearnResult() const noexcept { return audioAnalyzer.getLearnResult(); }
 	void clearLearnResult() noexcept { audioAnalyzer.clearLearnResult(); }
 
+
 	const AudioAnalyzer& getAnalyzer() const noexcept { return audioAnalyzer; }
+
+	int getProfileCount(bool isMasterMode) const noexcept
+	{
+		return profileManager.getProfileCount(isMasterMode);
+	}
+
+	juce::String getProfileName(bool isMasterMode, int index) const
+	{
+		return profileManager.getProfileName(isMasterMode, index);
+	}
+
+	bool addUserProfile(const juce::String& name, const juce::String& description,
+		const std::array<float, AudioAnalyzer::numBands>& midDb,
+		const std::array<float, AudioAnalyzer::numBands>& sideDb,
+		juce::StringArray sourceTrackNames = {}, juce::StringArray skippedTrackDetails = {},
+		int analyzedFrames = 0, int totalTrackCount = 0)
+	{
+		return profileManager.addUserProfile(name, description, midDb, sideDb,
+			std::move(sourceTrackNames), std::move(skippedTrackDetails),
+			analyzedFrames, totalTrackCount);
+	}
 
 	// Diagnostik för Stereo Match (atomiska snapshots från audio-tråden).
 	float getStereoLowCorrectionDb() const noexcept { return matchProcessor.getStereoLowCorrectionDb(); }
