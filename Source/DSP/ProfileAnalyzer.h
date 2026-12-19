@@ -17,11 +17,9 @@ class ProfileAnalyzer
 {
 public:
     static constexpr int numBands = AudioAnalyzer::numBands;
-    // Offline analysis uses a larger FFT than real-time Learn. The 4096-sample
-    // real-time window is too coarse to populate every one of the 32 low-to-high
-    // logarithmic bands. A 32768-sample window provides sufficient resolution
-    // for common sample rates while remaining practical for background analysis.
-    static constexpr int fftOrder = AudioAnalyzer::fftOrder + 3;
+    // Use the same 32768-sample resolution as real-time Learn so bundled/user
+    // profiles and live captures describe the same frequency bands.
+    static constexpr int fftOrder = AudioAnalyzer::fftOrder;
     static constexpr int fftSize = 1 << fftOrder;
     static constexpr int hopSize = fftSize / 2;
     static constexpr int numBins = fftSize / 2;
