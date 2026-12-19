@@ -306,11 +306,14 @@ public:
 
         diagnosticMatchAmountPct.store(matchAmountPct, std::memory_order_relaxed);
         const float matchScale = juce::jlimit(0.0f, 1.0f, matchAmountPct * 0.01f);
-        // Use a square-root response so useful stereo matching is audible
-        // earlier in the control range, while 100% remains unchanged.
+        // Master keeps the established square-root response:
         // 25% -> 50%, 50% -> 70.7%, 75% -> 86.6%, 100% -> 100%.
+        // Track uses a stronger curve so useful width matching is available
+        // through the middle of the control range. Both reach 100% at the top.
         const float stereoInput = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
-        const float stereoScale = std::sqrt(stereoInput);
+        const float stereoScale = isMasterMode
+            ? std::sqrt(stereoInput)
+            : std::pow(stereoInput, 0.35f);
 
         // Least-squares fit of the complete learned width-difference curve
         // to the actual low/high shelf response curves.
