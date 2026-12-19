@@ -468,13 +468,10 @@ private:
         };
 
         drawPanel({ area.getX(), area.getY(), area.getWidth(), panelHeight },
-            "MID  |  TONAL REFERENCE (dB)", lastResult->midDb, -35.0f, 20.0f,
+            "STEREO  |  TONAL REFERENCE (dB)", lastResult->stereoDb, -35.0f, 20.0f,
             juce::Colour(0xff28c7d9));
 
-        std::array<float, ProfileAnalyzer::numBands> widthDb{};
-        for (int band = 0; band < ProfileAnalyzer::numBands; ++band)
-            widthDb[static_cast<size_t>(band)] =
-                lastResult->sideDb[static_cast<size_t>(band)] - lastResult->midDb[static_cast<size_t>(band)];
+        const auto& widthDb = lastResult->widthDb;
 
         drawPanel({ area.getX(), area.getY() + panelHeight + gap, area.getWidth(), panelHeight },
             "SIDE / MID  |  STEREO WIDTH (dB)", widthDb, -40.0f, 12.0f,
