@@ -10,10 +10,10 @@ class AudioAnalyzer
 public:
 	enum class LearnResult : int { Idle = 0, Listening = 1, Succeeded = 2, FailedNoSignal = 3 };
 
-	static constexpr int fftOrder = 12;                  // 2^12 = 4096 samples
-	static constexpr int fftSize = 1 << fftOrder;       // 4096
-	static constexpr int hopSize = fftSize / 2;         // 2048 (50% överlappning)
-	static constexpr int numBins = fftSize / 2;         // 2048
+	static constexpr int fftOrder = 15;                  // 2^15 = 32768 samples
+	static constexpr int fftSize = 1 << fftOrder;       // 32768
+	static constexpr int hopSize = fftSize / 2;         // 16384 (50% överlappning)
+	static constexpr int numBins = fftSize / 2;         // 16384
 	static constexpr int numBands = 32;                  // 32 logaritmiska 1/3-oktavsband (20 Hz - 20 kHz)
 
 	struct SpectralProfile
