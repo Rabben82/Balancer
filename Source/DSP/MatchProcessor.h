@@ -127,12 +127,18 @@ public:
     bool hasMeasuredLowBandSignal() const noexcept { return diagnosticHasLowBandSignal.load(std::memory_order_relaxed); }
     bool hasMeasuredHighBandSignal() const noexcept { return diagnosticHasHighBandSignal.load(std::memory_order_relaxed); }
 
-    void copyMatchEqDiagnostics(std::array<float, numBands>& requestedDb,
+    void copyMatchEqDiagnostics(std::array<float, numBands>& sourceDb,
+                                std::array<float, numBands>& referenceDb,
+                                std::array<float, numBands>& differenceDb,
+                                std::array<float, numBands>& requestedDb,
                                 std::array<float, numBands>& appliedDb) const noexcept
     {
         for (int band = 0; band < numBands; ++band)
         {
             const auto index = static_cast<size_t>(band);
+            sourceDb[index] = diagnosticSourceStereoDb[index].load(std::memory_order_relaxed);
+            referenceDb[index] = diagnosticReferenceStereoDb[index].load(std::memory_order_relaxed);
+            differenceDb[index] = diagnosticDifferenceStereoDb[index].load(std::memory_order_relaxed);
             requestedDb[index] = diagnosticRequestedStereoGainDb[index].load(std::memory_order_relaxed);
             appliedDb[index] = diagnosticAppliedStereoResponseDb[index].load(std::memory_order_relaxed);
         }
@@ -262,6 +268,12 @@ public:
         tiltHighSide.reset();
 
         smoothedStereoGainDb.fill(0.0f);
+        for (auto& value : diagnosticSourceStereoDb)
+            value.store(0.0f, std::memory_order_relaxed);
+        for (auto& value : diagnosticReferenceStereoDb)
+            value.store(0.0f, std::memory_order_relaxed);
+        for (auto& value : diagnosticDifferenceStereoDb)
+            value.store(0.0f, std::memory_order_relaxed);
         for (auto& value : diagnosticRequestedStereoGainDb)
             value.store(0.0f, std::memory_order_relaxed);
         for (auto& value : diagnosticAppliedStereoResponseDb)
@@ -324,12 +336,20 @@ public:
             const auto idx = static_cast<size_t>(b);
             float targetStereo = 0.0f;
 
+            const float sourceStereoDb = learnedProfile.isValid
+                ? learnedProfile.stereoDb[idx] : 0.0f;
+            const float referenceStereoDb = learnedProfile.isValid
+                ? targetProfile.targetStereoDb[idx] : 0.0f;
+            const float tonalDifference = referenceStereoDb - sourceStereoDb;
+
+            diagnosticSourceStereoDb[idx].store(sourceStereoDb, std::memory_order_relaxed);
+            diagnosticReferenceStereoDb[idx].store(referenceStereoDb, std::memory_order_relaxed);
+            diagnosticDifferenceStereoDb[idx].store(tonalDifference, std::memory_order_relaxed);
+
             if (learnedProfile.isValid)
             {
                 if (matchScale > 0.0001f)
                 {
-                    const float tonalDifference =
-                        targetProfile.targetStereoDb[idx] - learnedProfile.stereoDb[idx];
 
                     // Adaptive matching: ignore small differences that are unlikely
                     // to be musically meaningful, then fade correction in smoothly.
@@ -721,6 +741,9 @@ private:
 
     std::array<float, numBands> targetStereoGainDb{};
     std::array<float, numBands> smoothedStereoGainDb{};
+    std::array<std::atomic<float>, numBands> diagnosticSourceStereoDb{};
+    std::array<std::atomic<float>, numBands> diagnosticReferenceStereoDb{};
+    std::array<std::atomic<float>, numBands> diagnosticDifferenceStereoDb{};
     std::array<std::atomic<float>, numBands> diagnosticRequestedStereoGainDb{};
     std::array<std::atomic<float>, numBands> diagnosticAppliedStereoResponseDb{};
     std::array<std::atomic<float>, numDiagnosticBands> diagnosticMidInputDb{};
