@@ -383,8 +383,8 @@ private:
 			for (int b = 0; b < numBands; ++b)
 			{
 				const auto index = static_cast<size_t>(b);
-				persistedMidDb[index].store(result.midDb[index], std::memory_order_relaxed);
-				persistedSideDb[index].store(result.sideDb[index], std::memory_order_relaxed);
+				persistedStereoDb[index].store(result.stereoDb[index], std::memory_order_relaxed);
+				persistedWidthDb[index].store(result.widthDb[index], std::memory_order_relaxed);
 			}
 			persistedVersion.fetch_add(1u, std::memory_order_release);
 			profileReady.store(true, std::memory_order_release);
