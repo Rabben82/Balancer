@@ -407,10 +407,6 @@ void BalancerAudioProcessorEditor::timerCallback()
 		const auto prefix = value > 0.05f ? "+" : "";
 		return prefix + juce::String(value, 1);
 	};
-	const float measuredLowDelta = engine.getMeasuredLowBandDeltaDb();
-	const float measuredHighDelta = engine.getMeasuredHighBandDeltaDb();
-	const bool hasMeasuredLowBand = engine.hasMeasuredLowBandSignal();
-	const bool hasMeasuredHighBand = engine.hasMeasuredHighBandSignal();
 	std::array<float, AudioAnalyzer::numBands> sourceEqDb{};
 	std::array<float, AudioAnalyzer::numBands> referenceEqDb{};
 	std::array<float, AudioAnalyzer::numBands> differenceEqDb{};
@@ -440,13 +436,17 @@ void BalancerAudioProcessorEditor::timerCallback()
 				? juce::String(frequencyKhz, 1) + "k"
 				: juce::String(juce::roundToInt(frequencyKhz * 1000.0f)) + "Hz";
 			const float remainingDb = differenceEqDb[index] - appliedEqDb[index];
+			const auto profileValue = [&compactDb, hasStereoLearn](float value)
+			{
+				return hasStereoLearn ? compactDb(value) : juce::String("--");
+			};
 			const juce::String entry = frequencyLabel
-				+ " S" + compactDb(sourceEqDb[index])
-				+ " R" + compactDb(referenceEqDb[index])
-				+ " D" + compactDb(differenceEqDb[index])
-				+ " Q" + compactDb(requestedEqDb[index])
-				+ " A" + compactDb(appliedEqDb[index])
-				+ " M" + compactDb(remainingDb);
+				+ " S" + profileValue(sourceEqDb[index])
+				+ " R" + profileValue(referenceEqDb[index])
+				+ " D" + profileValue(differenceEqDb[index])
+				+ " Q" + profileValue(requestedEqDb[index])
+				+ " A" + profileValue(appliedEqDb[index])
+				+ " X" + profileValue(remainingDb);
 			line += (line.isEmpty() ? "" : "  |  ") + entry;
 		}
 		eqDiagnosticLines += "\n" + line;
