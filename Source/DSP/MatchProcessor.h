@@ -314,9 +314,7 @@ public:
         // Master keeps the proven square-root response. Track is deliberately
         // more aggressive for this listening test; the previous Track baseline
         // is exactly the same square-root curve used by Master.
-        const float stereoScale = isMasterMode
-            ? std::sqrt(stereoInput)
-            : std::pow(stereoInput, 0.20f);
+        const float stereoScale = std::sqrt(stereoInput);
 
         // Least-squares fit of the complete learned width-difference curve
         // to the actual low/high shelf response curves.
