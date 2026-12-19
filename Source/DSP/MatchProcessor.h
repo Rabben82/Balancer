@@ -337,15 +337,17 @@ public:
                     // This is applied independently per band, so already-matched
                     // regions are not pushed further while other regions keep moving.
                     const float meaningfulDifference = applyMatchTolerance(tonalDifference);
-                    // Track profiles need more headroom to transfer an instrument
-                    // character, while Master keeps its existing effective limit.
+                    // Track is intentionally more aggressive in this test build
+                    // so the effect of instrument-profile matching is easier to judge.
+                    // Master retains its established response and correction ceiling.
                     constexpr float masterCorrectionLimitDb = 6.75f;
-                    constexpr float trackCorrectionLimitDb = 9.0f;
+                    constexpr float trackCorrectionLimitDb = 15.0f;
                     const float correctionLimitDb = isMasterMode
                         ? masterCorrectionLimitDb
                         : trackCorrectionLimitDb;
+                    const float correctionScale = isMasterMode ? 0.75f : 1.25f;
                     targetStereo = juce::jlimit(-correctionLimitDb, correctionLimitDb,
-                        meaningfulDifference * 0.75f) * matchScale;
+                        meaningfulDifference * correctionScale) * matchScale;
                 }
 
                 // Compare the frequency-dependent Side/Mid ratio, not the
