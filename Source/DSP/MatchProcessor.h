@@ -306,14 +306,9 @@ public:
 
         diagnosticMatchAmountPct.store(matchAmountPct, std::memory_order_relaxed);
         const float matchScale = juce::jlimit(0.0f, 1.0f, matchAmountPct * 0.01f);
-        // Master keeps the established square-root response:
+        // Track and Master use the same established square-root response:
         // 25% -> 50%, 50% -> 70.7%, 75% -> 86.6%, 100% -> 100%.
-        // Track uses a stronger curve so useful width matching is available
-        // through the middle of the control range. Both reach 100% at the top.
         const float stereoInput = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
-        // Master keeps the proven square-root response. Track is deliberately
-        // more aggressive for this listening test; the previous Track baseline
-        // is exactly the same square-root curve used by Master.
         const float stereoScale = std::sqrt(stereoInput);
 
         // Least-squares fit of the complete learned width-difference curve
