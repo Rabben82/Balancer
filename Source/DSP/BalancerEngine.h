@@ -115,10 +115,13 @@ public:
 	bool hasMeasuredLowBandSignal() const noexcept { return matchProcessor.hasMeasuredLowBandSignal(); }
 	bool hasMeasuredHighBandSignal() const noexcept { return matchProcessor.hasMeasuredHighBandSignal(); }
 
-    void copyMatchEqDiagnostics(std::array<float, AudioAnalyzer::numBands>& requestedDb,
+    void copyMatchEqDiagnostics(std::array<float, AudioAnalyzer::numBands>& sourceDb,
+                                std::array<float, AudioAnalyzer::numBands>& referenceDb,
+                                std::array<float, AudioAnalyzer::numBands>& differenceDb,
+                                std::array<float, AudioAnalyzer::numBands>& requestedDb,
                                 std::array<float, AudioAnalyzer::numBands>& appliedDb) const noexcept
     {
-        matchProcessor.copyMatchEqDiagnostics(requestedDb, appliedDb);
+        matchProcessor.copyMatchEqDiagnostics(sourceDb, referenceDb, differenceDb, requestedDb, appliedDb);
     }
 
     void copyMidSideSignalDiagnostics(std::array<float, MatchProcessor::numDiagnosticBands>& midInputDb,
