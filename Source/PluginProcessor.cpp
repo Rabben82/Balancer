@@ -69,7 +69,7 @@ void BalancerAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBloc
 
 void BalancerAudioProcessor::releaseResources()
 {
-	engine.reset();
+	engine.releaseResources();
 }
 
 bool BalancerAudioProcessor::isBusesLayoutSupported(

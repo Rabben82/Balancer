@@ -7,7 +7,7 @@
 #include "AudioAnalyzer.h"
 #include "ProfileManager.h"
 
-class MatchProcessor
+class MatchProcessor : private juce::Thread
 {
 private:
     // Allocation-free biquad. Coefficients and filter state live in fixed storage.
@@ -114,6 +114,38 @@ private:
 public:
     static constexpr int numBands = AudioAnalyzer::numBands;
 
+    enum class TrackBandStatus : int
+    {
+        Inactive = 0,
+        Active = 1,
+        HeldAtAmount = 2,
+        ReferenceLocked = 3,
+        ReferenceLockedHeld = 4,
+        BlockedByLockedBand = 5
+    };
+
+    MatchProcessor()
+        : juce::Thread("Balancer Track Match Control")
+    {
+    }
+
+    ~MatchProcessor() override
+    {
+        stopControlThread();
+    }
+
+    void resetTrackAdaptation() noexcept
+    {
+        trackEpoch.fetch_add(1u, std::memory_order_acq_rel);
+        trackContextRevision.fetch_add(1u, std::memory_order_acq_rel);
+        controlWakeEvent.signal();
+    }
+
+    void stopControlThreadForRelease() noexcept
+    {
+        stopControlThread();
+    }
+
     // Keep the continuously running diagnostic FFT lightweight. The actual
     // Learn/profile analysis retains its higher 32768-sample resolution.
     static constexpr int diagnosticFftOrder = 12; // 4096 samples
@@ -161,6 +193,27 @@ public:
         }
     }
 
+    void copyTrackBandDiagnostics(std::array<int, numBands>& status,
+                                  std::array<float, numBands>& fullDifferenceDb,
+                                  std::array<float, numBands>& amountTargetDb,
+                                  std::array<float, numBands>& normalisedResponseDb,
+                                  std::array<float, numBands>& activeTargetDb,
+                                  std::array<float, numBands>& residualDb,
+                                  std::array<float, numBands>& permanentCapDb) const noexcept
+    {
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            status[index] = diagnosticTrackStatus[index].load(std::memory_order_relaxed);
+            fullDifferenceDb[index] = diagnosticTrackFullDifferenceDb[index].load(std::memory_order_relaxed);
+            amountTargetDb[index] = diagnosticTrackAmountTargetDb[index].load(std::memory_order_relaxed);
+            normalisedResponseDb[index] = diagnosticTrackNormalisedResponseDb[index].load(std::memory_order_relaxed);
+            activeTargetDb[index] = diagnosticTrackActiveTargetDb[index].load(std::memory_order_relaxed);
+            residualDb[index] = diagnosticTrackResidualDb[index].load(std::memory_order_relaxed);
+            permanentCapDb[index] = diagnosticTrackPermanentCapDb[index].load(std::memory_order_relaxed);
+        }
+    }
+
     static constexpr int numDiagnosticBands = 3;
 
     void copyMidSideSignalDiagnostics(std::array<float, numDiagnosticBands>& midInputDb,
@@ -180,6 +233,7 @@ public:
 
     void prepare(double newSampleRate, int /*maxBlockSize*/, int /*numChannels*/)
     {
+        stopControlThread();
         sampleRate = newSampleRate > 0.0 ? newSampleRate : 44100.0;
 
         for (int b = 0; b < numBands; ++b)
@@ -272,6 +326,7 @@ public:
         coeffSmoothingAlpha = 0.18f;
         reset();
         updateAllFilters(true);
+        startControlThread();
     }
 
     void reset()
@@ -299,6 +354,9 @@ public:
         tiltHighSide.reset();
 
         smoothedStereoGainDb.fill(0.0f);
+        trackAudioContextInitialised = false;
+        trackAudioTargetEpoch = 0u;
+        resetTrackAdaptation();
         for (auto& value : diagnosticSourceStereoDb)
             value.store(0.0f, std::memory_order_relaxed);
         for (auto& value : diagnosticReferenceStereoDb)
@@ -312,7 +370,6 @@ public:
         smoothedSideLowGainDb = smoothedSideHighGainDb = 0.0f;
         targetSideLowGainDb = targetSideHighGainDb = 0.0f;
         samplesUntilUpdate = 0;
-        diagnosticUpdateCounter = 0;
         currentTiltDb = 0.0f;
         diagnosticMeasuredLowDeltaDb.store(0.0f, std::memory_order_relaxed);
         diagnosticMeasuredHighDeltaDb.store(0.0f, std::memory_order_relaxed);
@@ -342,6 +399,15 @@ public:
         smoothedActualInputPower.fill(0.0); smoothedActualOutputPower.fill(0.0);
         for (auto& value : diagnosticActualInputShapeDb) value.store(0.0f, std::memory_order_relaxed);
         for (auto& value : diagnosticActualOutputShapeDb) value.store(0.0f, std::memory_order_relaxed);
+        for (auto& value : diagnosticTrackStatus)
+            value.store(static_cast<int>(TrackBandStatus::Inactive), std::memory_order_relaxed);
+        for (auto& value : diagnosticTrackFullDifferenceDb) value.store(0.0f, std::memory_order_relaxed);
+        for (auto& value : diagnosticTrackAmountTargetDb) value.store(0.0f, std::memory_order_relaxed);
+        for (auto& value : diagnosticTrackNormalisedResponseDb) value.store(0.0f, std::memory_order_relaxed);
+        for (auto& value : diagnosticTrackActiveTargetDb) value.store(0.0f, std::memory_order_relaxed);
+        for (auto& value : diagnosticTrackResidualDb) value.store(0.0f, std::memory_order_relaxed);
+        for (auto& value : diagnosticTrackPermanentCapDb) value.store(0.0f, std::memory_order_relaxed);
+        for (auto& value : diagnosticTrackBlockedByBand) value.store(-1, std::memory_order_relaxed);
     }
 
     void process(juce::AudioBuffer<float>& buffer,
@@ -350,7 +416,8 @@ public:
                  float matchAmountPct,
                  float stereoMatchPct,
                  float tiltDb,
-                 bool isMasterMode)
+                 bool isMasterMode,
+                 int profileIndex)
     {
         const int numChannels = buffer.getNumChannels();
         const int numSamples = buffer.getNumSamples();
@@ -364,13 +431,11 @@ public:
         const float stereoInput = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
         const float stereoScale = std::sqrt(stereoInput);
 
-        // Track Match uses a response-aware correction loop. The desired curve
-        // is calculated from the learned/reference difference, then each filter
-        // is adjusted only by the response that is still missing at its band.
-        // This prevents overlapping filters from repeatedly pushing a band
-        // beyond its target.
-        std::array<float, numBands> desiredTrackResponseDb{};
-        std::array<bool, numBands> trackBandHasSignal{};
+        publishTrackContext(learnedProfile, targetProfile, matchAmountPct,
+                            isMasterMode, profileIndex);
+
+        if (!isMasterMode)
+            loadTrackTargetSnapshot();
 
         // Least-squares fit of the complete learned width-difference curve
         // to the actual low/high shelf response curves.
@@ -411,23 +476,6 @@ public:
                         targetStereo = juce::jlimit(-masterCorrectionLimitDb, masterCorrectionLimitDb,
                             meaningfulDifference * 0.75f) * matchScale;
                     }
-                    else
-                    {
-                        // Profiles are mean-normalized. A band more than 60 dB
-                        // below the profile mean has no useful source energy;
-                        // do not create bass/treble there to chase the reference.
-                        constexpr float minimumSourceShapeDb = -60.0f;
-                        const bool hasSourceSignal = sourceStereoDb > minimumSourceShapeDb;
-                        trackBandHasSignal[idx] = hasSourceSignal;
-
-                        if (hasSourceSignal)
-                        {
-                            constexpr float trackCorrectionLimitDb = 15.0f;
-                            desiredTrackResponseDb[idx] = juce::jlimit(
-                                -trackCorrectionLimitDb, trackCorrectionLimitDb,
-                                meaningfulDifference) * matchScale;
-                        }
-                    }
                 }
 
                 // Compare the frequency-dependent Side/Mid ratio, not the
@@ -458,32 +506,9 @@ public:
                 }
             }
 
-            targetStereoGainDb[idx] = isMasterMode ? targetStereo : 0.0f;
+            targetStereoGainDb[idx] = isMasterMode ? targetStereo : targetStereoGainDb[idx];
             if (isMasterMode)
                 diagnosticRequestedStereoGainDb[idx].store(targetStereo, std::memory_order_relaxed);
-        }
-
-        if (!isMasterMode)
-        {
-            // Temporary stable Track path: restore the proven direct per-band
-            // correction while the joint response-aware solver is redesigned.
-            // Source-silent bands remain excluded by trackBandHasSignal.
-            constexpr float trackCorrectionLimitDb = 15.0f;
-            constexpr float trackCorrectionScale = 1.25f;
-
-            for (int band = 0; band < numBands; ++band)
-            {
-                const auto index = static_cast<size_t>(band);
-                const float requested = trackBandHasSignal[index]
-                    ? desiredTrackResponseDb[index] * trackCorrectionScale
-                    : 0.0f;
-
-                targetStereoGainDb[index] = juce::jlimit(
-                    -trackCorrectionLimitDb, trackCorrectionLimitDb, requested);
-
-                diagnosticRequestedStereoGainDb[index].store(
-                    targetStereoGainDb[index], std::memory_order_relaxed);
-            }
         }
 
         // Solve the 2x2 least-squares system:
@@ -787,6 +812,566 @@ private:
         diagnosticActualSpectrumReady.store(true, std::memory_order_relaxed);
     }
 
+    void startControlThread()
+    {
+        if (!isThreadRunning())
+            startThread();
+    }
+
+    void stopControlThread() noexcept
+    {
+        if (!isThreadRunning())
+            return;
+
+        signalThreadShouldExit();
+        controlWakeEvent.signal();
+        stopThread(2000);
+    }
+
+    void run() override
+    {
+        bool needsPeriodicControl = false;
+        while (!threadShouldExit())
+        {
+            controlWakeEvent.wait(needsPeriodicControl ? 40 : -1);
+            if (threadShouldExit())
+                break;
+
+            needsPeriodicControl = computeTrackControlStep();
+        }
+    }
+
+    static bool arraysEqual(const std::array<float, numBands>& left,
+                            const std::array<float, numBands>& right) noexcept
+    {
+        for (int band = 0; band < numBands; ++band)
+            if (left[static_cast<size_t>(band)] != right[static_cast<size_t>(band)])
+                return false;
+        return true;
+    }
+
+    void publishTrackContext(const AudioAnalyzer::SpectralProfile& learnedProfile,
+                             const ProfileManager::ReferenceProfile& targetProfile,
+                             float matchAmountPct,
+                             bool isMasterMode,
+                             int profileIndex) noexcept
+    {
+        std::array<float, numBands> learnedStereo = learnedProfile.stereoDb;
+        std::array<float, numBands> referenceStereo = targetProfile.targetStereoDb;
+        const bool structuralChange = !trackAudioContextInitialised
+            || trackAudioContextMasterMode != isMasterMode
+            || trackAudioContextProfileIndex != profileIndex
+            || trackAudioContextLearnedValid != learnedProfile.isValid
+            || !arraysEqual(trackAudioContextLearnedStereo, learnedStereo)
+            || !arraysEqual(trackAudioContextReferenceStereo, referenceStereo);
+        const bool amountChanged = !trackAudioContextInitialised
+            || std::abs(trackAudioContextMatchAmountPct - matchAmountPct) > 0.0001f;
+
+        if (!structuralChange && !amountChanged)
+            return;
+
+        if (structuralChange)
+            trackEpoch.fetch_add(1u, std::memory_order_acq_rel);
+
+        trackContextSequence.fetch_add(1u, std::memory_order_acq_rel);
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            controlLearnedStereoDb[index].store(learnedStereo[index], std::memory_order_relaxed);
+            controlReferenceStereoDb[index].store(referenceStereo[index], std::memory_order_relaxed);
+        }
+        controlLearnedValid.store(learnedProfile.isValid, std::memory_order_relaxed);
+        controlMatchAmountPct.store(matchAmountPct, std::memory_order_relaxed);
+        controlMasterMode.store(isMasterMode, std::memory_order_relaxed);
+        controlProfileIndex.store(profileIndex, std::memory_order_relaxed);
+        trackContextRevision.fetch_add(1u, std::memory_order_acq_rel);
+        trackContextSequence.fetch_add(1u, std::memory_order_release);
+
+        trackAudioContextInitialised = true;
+        trackAudioContextMasterMode = isMasterMode;
+        trackAudioContextProfileIndex = profileIndex;
+        trackAudioContextLearnedValid = learnedProfile.isValid;
+        trackAudioContextMatchAmountPct = matchAmountPct;
+        trackAudioContextLearnedStereo = learnedStereo;
+        trackAudioContextReferenceStereo = referenceStereo;
+        controlWakeEvent.signal();
+    }
+
+    bool readTrackContext(std::array<float, numBands>& learnedStereo,
+                          std::array<float, numBands>& referenceStereo,
+                          bool& learnedValid,
+                          float& matchAmountPct,
+                          bool& isMasterMode,
+                          int& profileIndex,
+                          uint64_t& epoch,
+                          uint64_t& revision) const noexcept
+    {
+        for (int attempt = 0; attempt < 3; ++attempt)
+        {
+            const auto before = trackContextSequence.load(std::memory_order_acquire);
+            if ((before & 1u) != 0u)
+                continue;
+
+            for (int band = 0; band < numBands; ++band)
+            {
+                const auto index = static_cast<size_t>(band);
+                learnedStereo[index] = controlLearnedStereoDb[index].load(std::memory_order_relaxed);
+                referenceStereo[index] = controlReferenceStereoDb[index].load(std::memory_order_relaxed);
+            }
+            learnedValid = controlLearnedValid.load(std::memory_order_relaxed);
+            matchAmountPct = controlMatchAmountPct.load(std::memory_order_relaxed);
+            isMasterMode = controlMasterMode.load(std::memory_order_relaxed);
+            profileIndex = controlProfileIndex.load(std::memory_order_relaxed);
+            epoch = trackEpoch.load(std::memory_order_acquire);
+            revision = trackContextRevision.load(std::memory_order_acquire);
+
+            const auto after = trackContextSequence.load(std::memory_order_acquire);
+            if (before == after && (after & 1u) == 0u)
+                return true;
+        }
+        return false;
+    }
+
+    bool readAppliedTrackGains(std::array<float, numBands>& gains) const noexcept
+    {
+        for (int attempt = 0; attempt < 3; ++attempt)
+        {
+            const auto before = appliedGainSequence.load(std::memory_order_acquire);
+            if ((before & 1u) != 0u)
+                continue;
+
+            for (int band = 0; band < numBands; ++band)
+                gains[static_cast<size_t>(band)] = appliedTrackGainDb[static_cast<size_t>(band)].load(std::memory_order_relaxed);
+
+            const auto after = appliedGainSequence.load(std::memory_order_acquire);
+            if (before == after && (after & 1u) == 0u)
+                return true;
+        }
+        return false;
+    }
+
+    void loadTrackTargetSnapshot() noexcept
+    {
+        const auto expectedEpoch = trackEpoch.load(std::memory_order_acquire);
+        const auto expectedRevision = trackContextRevision.load(std::memory_order_acquire);
+        const auto before = targetSequence.load(std::memory_order_acquire);
+        if ((before & 1u) != 0u)
+        {
+            if (trackAudioTargetEpoch != expectedEpoch)
+                targetStereoGainDb.fill(0.0f);
+            return;
+        }
+
+        std::array<float, numBands> snapshot{};
+        for (int band = 0; band < numBands; ++band)
+            snapshot[static_cast<size_t>(band)] = targetGainDb[static_cast<size_t>(band)].load(std::memory_order_relaxed);
+
+        const auto publishedEpoch = targetEpoch.load(std::memory_order_relaxed);
+        const auto publishedRevision = targetRevision.load(std::memory_order_relaxed);
+        const auto after = targetSequence.load(std::memory_order_acquire);
+
+        if (before != after || (after & 1u) != 0u
+            || publishedEpoch != expectedEpoch || publishedRevision != expectedRevision)
+        {
+            if (trackAudioTargetEpoch != expectedEpoch)
+                targetStereoGainDb.fill(0.0f);
+            return;
+        }
+
+        targetStereoGainDb = snapshot;
+        trackAudioTargetEpoch = publishedEpoch;
+    }
+
+    void publishTargetSnapshot(const std::array<float, numBands>& gains,
+                               uint64_t epoch,
+                               uint64_t revision) noexcept
+    {
+        targetSequence.fetch_add(1u, std::memory_order_acq_rel);
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            targetGainDb[index].store(juce::jlimit(-15.0f, 15.0f, gains[index]), std::memory_order_relaxed);
+            diagnosticRequestedStereoGainDb[index].store(gains[index], std::memory_order_relaxed);
+        }
+        targetEpoch.store(epoch, std::memory_order_relaxed);
+        targetRevision.store(revision, std::memory_order_relaxed);
+        targetSequence.fetch_add(1u, std::memory_order_release);
+    }
+
+    void calculateResponse(const std::array<float, numBands>& gains,
+                           std::array<float, numBands>& rawResponse,
+                           std::array<float, numBands>& normalisedResponse) const noexcept
+    {
+        rawResponse.fill(0.0f);
+        for (int filterBand = 0; filterBand < numBands; ++filterBand)
+        {
+            Biquad filter;
+            const auto filterIndex = static_cast<size_t>(filterBand);
+            filter.setPeak(bandCosOmega[filterIndex], bandSinOmega[filterIndex], 3.6f, gains[filterIndex]);
+            for (int probeBand = 0; probeBand < numBands; ++probeBand)
+            {
+                const auto probeIndex = static_cast<size_t>(probeBand);
+                const double omega = 2.0 * juce::MathConstants<double>::pi
+                    * static_cast<double>(centerFreqs[probeIndex]) / sampleRate;
+                rawResponse[probeIndex] += filter.getMagnitudeDb(static_cast<float>(omega));
+            }
+        }
+
+        float mean = 0.0f;
+        for (const auto value : rawResponse)
+            mean += value;
+        mean /= static_cast<float>(numBands);
+        for (int band = 0; band < numBands; ++band)
+            normalisedResponse[static_cast<size_t>(band)] = rawResponse[static_cast<size_t>(band)] - mean;
+    }
+
+    bool applyTrackCandidate(int candidateBand,
+                             float requestedStep,
+                             float targetResponse,
+                             const std::array<float, numBands>& activeTargets,
+                             const std::array<float, numBands>& permanentCaps,
+                             std::array<float, numBands>& gains,
+                             std::array<float, numBands>& rawResponse,
+                             std::array<float, numBands>& normalisedResponse,
+                             int& blockedByBand) const noexcept
+    {
+        const auto candidateIndex = static_cast<size_t>(candidateBand);
+        const float currentGain = gains[candidateIndex];
+        const float limitedGain = juce::jlimit(-15.0f, 15.0f, currentGain + requestedStep);
+        const float step = limitedGain - currentGain;
+        if (std::abs(step) < 0.0001f)
+            return false;
+
+        Biquad oldFilter;
+        Biquad newFilter;
+        oldFilter.setPeak(bandCosOmega[candidateIndex], bandSinOmega[candidateIndex], 3.6f, currentGain);
+        newFilter.setPeak(bandCosOmega[candidateIndex], bandSinOmega[candidateIndex], 3.6f, limitedGain);
+
+        std::array<float, numBands> responseDelta{};
+        float deltaMean = 0.0f;
+        for (int probeBand = 0; probeBand < numBands; ++probeBand)
+        {
+            const auto probeIndex = static_cast<size_t>(probeBand);
+            const float omega = static_cast<float>(2.0 * juce::MathConstants<double>::pi
+                * static_cast<double>(centerFreqs[probeIndex]) / sampleRate);
+            responseDelta[probeIndex] = newFilter.getMagnitudeDb(omega) - oldFilter.getMagnitudeDb(omega);
+            deltaMean += responseDelta[probeIndex];
+        }
+        deltaMean /= static_cast<float>(numBands);
+
+        std::array<float, numBands> candidateNormalised = normalisedResponse;
+        for (int band = 0; band < numBands; ++band)
+            candidateNormalised[static_cast<size_t>(band)] += responseDelta[static_cast<size_t>(band)] - deltaMean;
+
+        float alpha = 1.0f;
+        blockedByBand = -1;
+        const float currentError = targetResponse - normalisedResponse[candidateIndex];
+        const float candidateDelta = candidateNormalised[candidateIndex] - normalisedResponse[candidateIndex];
+        if (currentError * candidateDelta > 0.0f && std::abs(candidateDelta) > std::abs(currentError))
+            alpha = juce::jmin(alpha, std::abs(currentError / candidateDelta));
+
+        constexpr float lockToleranceDb = 0.75f;
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            const float cap = permanentCaps[index];
+            if (std::abs(cap) <= 0.001f)
+                continue;
+
+            // Never push a locked band past its reference cap. The tighter
+            // amount boundary only applies while the band is still within it;
+            // otherwise a lowered Match amount would block every move back.
+            const float activeTarget = activeTargets[index];
+            float boundary = cap > 0.0f ? cap + lockToleranceDb : cap - lockToleranceDb;
+            if (cap > 0.0f && normalisedResponse[index] <= activeTarget + lockToleranceDb)
+                boundary = juce::jmin(boundary, activeTarget + lockToleranceDb);
+            else if (cap < 0.0f && normalisedResponse[index] >= activeTarget - lockToleranceDb)
+                boundary = juce::jmax(boundary, activeTarget - lockToleranceDb);
+            const float delta = candidateNormalised[index] - normalisedResponse[index];
+
+            if (cap > 0.0f && delta > 0.0f)
+            {
+                const float allowed = boundary - normalisedResponse[index];
+                if (allowed <= 0.0f)
+                {
+                    alpha = 0.0f;
+                    blockedByBand = band;
+                }
+                else if (delta > allowed)
+                {
+                    alpha = juce::jmin(alpha, allowed / delta);
+                    blockedByBand = band;
+                }
+            }
+            else if (cap < 0.0f && delta < 0.0f)
+            {
+                const float allowed = boundary - normalisedResponse[index];
+                if (allowed >= 0.0f)
+                {
+                    alpha = 0.0f;
+                    blockedByBand = band;
+                }
+                else if (delta < allowed)
+                {
+                    alpha = juce::jmin(alpha, allowed / delta);
+                    blockedByBand = band;
+                }
+            }
+        }
+
+        alpha = juce::jlimit(0.0f, 1.0f, alpha);
+        if (alpha <= 0.0001f)
+            return false;
+
+        const float appliedStep = step * alpha;
+        gains[candidateIndex] = currentGain + appliedStep;
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            rawResponse[index] += responseDelta[index] * alpha;
+        }
+
+        float mean = 0.0f;
+        for (const auto value : rawResponse)
+            mean += value;
+        mean /= static_cast<float>(numBands);
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            normalisedResponse[index] = rawResponse[index] - mean;
+        }
+        return true;
+    }
+
+    void publishTrackDiagnostics(const std::array<TrackBandStatus, numBands>& statuses,
+                                 const std::array<float, numBands>& fullDifference,
+                                 const std::array<float, numBands>& amountTarget,
+                                 const std::array<float, numBands>& normalisedResponse,
+                                 const std::array<float, numBands>& activeTarget,
+                                 const std::array<float, numBands>& permanentCap,
+                                 const std::array<int, numBands>& blockedByBand) noexcept
+    {
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            diagnosticTrackStatus[index].store(static_cast<int>(statuses[index]), std::memory_order_relaxed);
+            diagnosticTrackFullDifferenceDb[index].store(fullDifference[index], std::memory_order_relaxed);
+            diagnosticTrackAmountTargetDb[index].store(amountTarget[index], std::memory_order_relaxed);
+            diagnosticTrackNormalisedResponseDb[index].store(normalisedResponse[index], std::memory_order_relaxed);
+            diagnosticTrackActiveTargetDb[index].store(activeTarget[index], std::memory_order_relaxed);
+            diagnosticTrackResidualDb[index].store(activeTarget[index] - normalisedResponse[index], std::memory_order_relaxed);
+            diagnosticTrackPermanentCapDb[index].store(permanentCap[index], std::memory_order_relaxed);
+            diagnosticTrackBlockedByBand[index].store(blockedByBand[index], std::memory_order_relaxed);
+        }
+    }
+
+    bool computeTrackControlStep()
+    {
+        std::array<float, numBands> learnedStereo{};
+        std::array<float, numBands> referenceStereo{};
+        bool learnedValid = false;
+        bool isMasterMode = false;
+        float matchAmountPct = 0.0f;
+        int profileIndex = 0;
+        uint64_t epoch = 0;
+        uint64_t revision = 0;
+
+        if (!readTrackContext(learnedStereo, referenceStereo, learnedValid,
+                              matchAmountPct, isMasterMode, profileIndex, epoch, revision))
+            return true;
+
+        std::array<float, numBands> appliedGain{};
+        if (!readAppliedTrackGains(appliedGain))
+            return true;
+
+        std::array<float, numBands> rawResponse{};
+        std::array<float, numBands> normalisedResponse{};
+        calculateResponse(appliedGain, rawResponse, normalisedResponse);
+        for (int band = 0; band < numBands; ++band)
+            diagnosticAppliedStereoResponseDb[static_cast<size_t>(band)].store(rawResponse[static_cast<size_t>(band)], std::memory_order_relaxed);
+        diagnosticMatchEqLrResponseDifferenceDb.store(0.0f, std::memory_order_relaxed);
+
+        if (isMasterMode)
+            return false;
+
+        if (!learnedValid)
+        {
+            std::array<float, numBands> neutral{};
+            publishTargetSnapshot(neutral, epoch, revision);
+            for (int band = 0; band < numBands; ++band)
+            {
+                diagnosticTrackStatus[static_cast<size_t>(band)].store(
+                    static_cast<int>(TrackBandStatus::Inactive), std::memory_order_relaxed);
+            }
+            return false;
+        }
+
+        bool needsFurtherControl = false;
+        const float matchScale = juce::jlimit(0.0f, 1.0f, matchAmountPct * 0.01f);
+        std::array<float, numBands> fullDifference{};
+        std::array<float, numBands> amountTarget{};
+        std::array<float, numBands> activeTarget{};
+        std::array<float, numBands> permanentCap{};
+        std::array<bool, numBands> hasSignal{};
+        std::array<int, numBands> blockedByBand{};
+        blockedByBand.fill(-1);
+
+        float fullDifferenceMean = 0.0f;
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            fullDifference[index] = applyMatchTolerance(referenceStereo[index] - learnedStereo[index]);
+            fullDifferenceMean += fullDifference[index];
+            hasSignal[index] = learnedStereo[index] > -60.0f;
+        }
+        fullDifferenceMean /= static_cast<float>(numBands);
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            fullDifference[index] -= fullDifferenceMean;
+            amountTarget[index] = fullDifference[index] * matchScale;
+        }
+
+        const bool structuralReset = !controlStateInitialised || controlStateEpoch != epoch;
+        if (structuralReset)
+        {
+            controlStateInitialised = true;
+            controlStateEpoch = epoch;
+            controlStateRevision = revision;
+            trackStatus.fill(TrackBandStatus::Inactive);
+            trackLockedResponse.fill(0.0f);
+            trackPermanentCap.fill(0.0f);
+            retryBlockedBands = false;
+            permanentCap.fill(0.0f);
+        }
+
+        const bool amountChanged = structuralReset || std::abs(controlStateMatchScale - matchScale) > 0.0001f;
+        controlStateRevision = revision;
+        controlStateMatchScale = matchScale;
+        permanentCap = trackPermanentCap;
+
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            const bool hasReferenceLock = std::abs(trackPermanentCap[index]) > 0.001f;
+            const bool wasBlocked = trackStatus[index] == TrackBandStatus::BlockedByLockedBand;
+            const bool mayRetryBlocked = amountChanged || retryBlockedBands;
+            if (hasReferenceLock)
+            {
+                const float cap = trackPermanentCap[index];
+                if (cap > 0.0f)
+                    activeTarget[index] = juce::jmin(amountTarget[index], cap);
+                else if (cap < 0.0f)
+                    activeTarget[index] = juce::jmax(amountTarget[index], cap);
+                else
+                    activeTarget[index] = 0.0f;
+
+                if (!wasBlocked || mayRetryBlocked)
+                {
+                    trackStatus[index] = std::abs(activeTarget[index] - cap) > 0.0001f
+                        ? TrackBandStatus::ReferenceLockedHeld
+                        : TrackBandStatus::ReferenceLocked;
+                }
+            }
+            else
+            {
+                if ((amountChanged && trackStatus[index] == TrackBandStatus::HeldAtAmount)
+                    || (wasBlocked && mayRetryBlocked))
+                    trackStatus[index] = TrackBandStatus::Active;
+
+                if (!hasSignal[index])
+                    trackStatus[index] = TrackBandStatus::Inactive;
+
+                activeTarget[index] = hasSignal[index] ? amountTarget[index] : 0.0f;
+            }
+        }
+        retryBlockedBands = false;
+
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            if (trackStatus[index] == TrackBandStatus::BlockedByLockedBand)
+                continue;
+
+            const bool referenceState = std::abs(trackPermanentCap[index]) > 0.001f;
+            const bool hasAppliedCorrection = std::abs(appliedGain[index]) > 0.05f;
+            const bool needsCorrection = referenceState
+                ? std::abs(activeTarget[index] - normalisedResponse[index]) > 0.75f
+                : hasSignal[index] && (trackStatus[index] == TrackBandStatus::Active
+                    || trackStatus[index] == TrackBandStatus::Inactive)
+                    || (!hasSignal[index] && hasAppliedCorrection);
+
+            if (!needsCorrection)
+                continue;
+
+            const float error = activeTarget[index] - normalisedResponse[index];
+            if (std::abs(error) <= 0.75f)
+            {
+                if (!hasSignal[index])
+                {
+                    trackStatus[index] = TrackBandStatus::Inactive;
+                    continue;
+                }
+
+                if (std::abs(fullDifference[index] - normalisedResponse[index]) <= 0.75f)
+                {
+                    trackStatus[index] = TrackBandStatus::ReferenceLocked;
+                    trackLockedResponse[index] = normalisedResponse[index];
+                    trackPermanentCap[index] = normalisedResponse[index];
+                    permanentCap[index] = normalisedResponse[index];
+                }
+                else if (!referenceState)
+                {
+                    trackStatus[index] = TrackBandStatus::HeldAtAmount;
+                }
+                continue;
+            }
+
+            Biquad currentFilter;
+            Biquad unitFilter;
+            currentFilter.setPeak(bandCosOmega[index], bandSinOmega[index], 3.6f, appliedGain[index]);
+            unitFilter.setPeak(bandCosOmega[index], bandSinOmega[index], 3.6f, appliedGain[index] + 1.0f);
+            const float omega = static_cast<float>(2.0 * juce::MathConstants<double>::pi
+                * static_cast<double>(centerFreqs[index]) / sampleRate);
+            const float slope = juce::jmax(0.1f, unitFilter.getMagnitudeDb(omega) - currentFilter.getMagnitudeDb(omega));
+            const float requestedStep = juce::jlimit(-0.75f, 0.75f, (error / slope) * 1.25f);
+            int blocker = -1;
+            const bool applied = applyTrackCandidate(band, requestedStep, activeTarget[index],
+                activeTarget, permanentCap, appliedGain, rawResponse,
+                normalisedResponse, blocker);
+
+            if (!applied)
+            {
+                if (blocker >= 0)
+                {
+                    trackStatus[index] = TrackBandStatus::BlockedByLockedBand;
+                    blockedByBand[index] = blocker;
+                }
+                continue;
+            }
+
+            needsFurtherControl = true;
+            if (std::abs(fullDifference[index] - normalisedResponse[index]) <= 0.75f)
+            {
+                trackStatus[index] = TrackBandStatus::ReferenceLocked;
+                trackLockedResponse[index] = normalisedResponse[index];
+                trackPermanentCap[index] = normalisedResponse[index];
+                permanentCap[index] = normalisedResponse[index];
+            }
+            else if (std::abs(activeTarget[index] -             normalisedResponse[index]) <= 0.75f
+                                 && !referenceState)
+            {
+                trackStatus[index] = TrackBandStatus::HeldAtAmount;
+            }
+        }
+
+        publishTargetSnapshot(appliedGain, epoch, revision);
+        publishTrackDiagnostics(trackStatus, fullDifference, amountTarget,
+                                normalisedResponse, activeTarget, trackPermanentCap, blockedByBand);
+        retryBlockedBands = needsFurtherControl;
+        return needsFurtherControl;
+    }
+
     // Differences inside this range are treated as already matched.
     // The following transition range fades correction in without a hard threshold.
     static constexpr float matchToleranceDb = 0.75f;
@@ -828,36 +1413,13 @@ private:
                                     bandQ, smoothedStereoGainDb[idx]);
         }
 
-        // Refresh the diagnostic response at roughly 10 Hz. The calculation
-        // is intentionally throttled so it has negligible impact on the audio thread.
-        if (immediate || --diagnosticUpdateCounter <= 0)
+        appliedGainSequence.fetch_add(1u, std::memory_order_acq_rel);
+        for (int band = 0; band < numBands; ++band)
         {
-            diagnosticUpdateCounter = 70;
-            float maxLrDifferenceDb = 0.0f;
-            for (int probeBand = 0; probeBand < numBands; ++probeBand)
-            {
-                const auto probeIndex = static_cast<size_t>(probeBand);
-                const double safeFrequency = juce::jlimit(
-                    10.0, sampleRate * 0.45, static_cast<double>(centerFreqs[probeIndex]));
-                const float omega = static_cast<float>(
-                    2.0 * juce::MathConstants<double>::pi * safeFrequency / sampleRate);
-                float combinedResponseDb = 0.0f;
-                float leftResponseDb = 0.0f;
-                float rightResponseDb = 0.0f;
-                for (int filterBand = 0; filterBand < numBands; ++filterBand)
-                {
-                    const auto filterIndex = static_cast<size_t>(filterBand);
-                    leftResponseDb += leftMatchFilters[filterIndex].getMagnitudeDb(omega);
-                    rightResponseDb += rightMatchFilters[filterIndex].getMagnitudeDb(omega);
-                }
-                combinedResponseDb = leftResponseDb;
-                maxLrDifferenceDb = juce::jmax(maxLrDifferenceDb, std::abs(leftResponseDb - rightResponseDb));
-
-                diagnosticAppliedStereoResponseDb[probeIndex].store(
-                    combinedResponseDb, std::memory_order_relaxed);
-            }
-            diagnosticMatchEqLrResponseDifferenceDb.store(maxLrDifferenceDb, std::memory_order_relaxed);
+            const auto index = static_cast<size_t>(band);
+            appliedTrackGainDb[index].store(smoothedStereoGainDb[index], std::memory_order_relaxed);
         }
+        appliedGainSequence.fetch_add(1u, std::memory_order_release);
 
         if (immediate)
         {
@@ -889,7 +1451,6 @@ private:
 
     double sampleRate = 44100.0;
     int samplesUntilUpdate = 0;
-    int diagnosticUpdateCounter = 0;
     float coeffSmoothingAlpha = 0.18f;
     float currentTiltDb = 0.0f;
 
@@ -902,6 +1463,51 @@ private:
     float sideHighCosOmega = 0.0f, sideHighSinOmega = 0.0f;
     float tiltLowCosOmega = 0.0f, tiltLowSinOmega = 0.0f;
     float tiltHighCosOmega = 0.0f, tiltHighSinOmega = 0.0f;
+
+    juce::WaitableEvent controlWakeEvent;
+    std::atomic<uint64_t> trackEpoch{ 1u };
+    std::atomic<uint64_t> trackContextRevision{ 0u };
+    std::atomic<uint64_t> trackContextSequence{ 0u };
+    std::atomic<uint64_t> targetSequence{ 0u };
+    std::atomic<uint64_t> targetEpoch{ 0u };
+    std::atomic<uint64_t> targetRevision{ 0u };
+    std::atomic<uint64_t> appliedGainSequence{ 0u };
+
+    std::array<std::atomic<float>, numBands> controlLearnedStereoDb{};
+    std::array<std::atomic<float>, numBands> controlReferenceStereoDb{};
+    std::array<std::atomic<float>, numBands> targetGainDb{};
+    std::array<std::atomic<float>, numBands> appliedTrackGainDb{};
+    std::atomic<bool> controlLearnedValid{ false };
+    std::atomic<float> controlMatchAmountPct{ 0.0f };
+    std::atomic<bool> controlMasterMode{ false };
+    std::atomic<int> controlProfileIndex{ 0 };
+
+    bool trackAudioContextInitialised = false;
+    bool trackAudioContextMasterMode = false;
+    bool trackAudioContextLearnedValid = false;
+    int trackAudioContextProfileIndex = -1;
+    float trackAudioContextMatchAmountPct = -1.0f;
+    uint64_t trackAudioTargetEpoch = 0u;
+    std::array<float, numBands> trackAudioContextLearnedStereo{};
+    std::array<float, numBands> trackAudioContextReferenceStereo{};
+
+    bool controlStateInitialised = false;
+    uint64_t controlStateEpoch = 0u;
+    uint64_t controlStateRevision = 0u;
+    float controlStateMatchScale = -1.0f;
+    bool retryBlockedBands = false;
+    std::array<TrackBandStatus, numBands> trackStatus{};
+    std::array<float, numBands> trackLockedResponse{};
+    std::array<float, numBands> trackPermanentCap{};
+
+    std::array<std::atomic<int>, numBands> diagnosticTrackStatus{};
+    std::array<std::atomic<float>, numBands> diagnosticTrackFullDifferenceDb{};
+    std::array<std::atomic<float>, numBands> diagnosticTrackAmountTargetDb{};
+    std::array<std::atomic<float>, numBands> diagnosticTrackNormalisedResponseDb{};
+    std::array<std::atomic<float>, numBands> diagnosticTrackActiveTargetDb{};
+    std::array<std::atomic<float>, numBands> diagnosticTrackResidualDb{};
+    std::array<std::atomic<float>, numBands> diagnosticTrackPermanentCapDb{};
+    std::array<std::atomic<int>, numBands> diagnosticTrackBlockedByBand{};
 
     std::atomic<float> diagnosticMatchAmountPct{ 0.0f };
     std::atomic<float> diagnosticMatchEqLrResponseDifferenceDb{ 0.0f };

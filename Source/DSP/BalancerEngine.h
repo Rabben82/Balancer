@@ -39,6 +39,14 @@ public:
 		matchProcessor.reset();
 	}
 
+	void releaseResources()
+	{
+		matchProcessor.stopControlThreadForRelease();
+		gainProcessor.reset();
+		audioAnalyzer.reset();
+		matchProcessor.reset();
+	}
+
 	void process(juce::AudioBuffer<float>& buffer, const BalancerProcessParams& params)
 	{
 		// 1. Spara torr insignal (för klickfri bypass & Auto Gain-referens)
@@ -59,7 +67,8 @@ public:
 				params.matchAmount,
 				params.stereoMatch,
 				params.tiltDb,
-                params.isMasterMode);
+				params.isMasterMode,
+				params.profileIndex);
 		}
 
 		// 4. Applicera Auto Gain, Output Gain och klickfri Bypass
@@ -67,12 +76,20 @@ public:
 	}
 
 	// Learn-styrning & status
-	void startLearn() noexcept { audioAnalyzer.startLearn(); }
+	void startLearn() noexcept
+	{
+		matchProcessor.resetTrackAdaptation();
+		audioAnalyzer.startLearn();
+	}
 	void stopLearn() noexcept { audioAnalyzer.stopLearn(); }
 	bool isLearning() const noexcept { return audioAnalyzer.isLearning(); }
 	bool hasLearnedProfile() const noexcept { return audioAnalyzer.hasLearnedProfile(); }
 	AudioAnalyzer::SpectralProfile getLearnedProfileForState() const noexcept { return audioAnalyzer.getLearnedProfileForState(); }
-	void restoreLearnedProfile(const AudioAnalyzer::SpectralProfile& profile) noexcept { audioAnalyzer.restoreLearnedProfile(profile); }
+	void restoreLearnedProfile(const AudioAnalyzer::SpectralProfile& profile) noexcept
+	{
+		matchProcessor.resetTrackAdaptation();
+		audioAnalyzer.restoreLearnedProfile(profile);
+	}
 	float getLearnProgress() const noexcept { return audioAnalyzer.getLearnProgress(); }
 	AudioAnalyzer::LearnResult getLearnResult() const noexcept { return audioAnalyzer.getLearnResult(); }
 	void clearLearnResult() noexcept { audioAnalyzer.clearLearnResult(); }
@@ -123,16 +140,30 @@ public:
         matchProcessor.copyActualSpectrumDiagnostics(inputDb, outputDb);
     }
 
-    void copyMatchEqDiagnostics(std::array<float, AudioAnalyzer::numBands>& sourceDb,
-                                std::array<float, AudioAnalyzer::numBands>& referenceDb,
-                                std::array<float, AudioAnalyzer::numBands>& differenceDb,
-                                std::array<float, AudioAnalyzer::numBands>& requestedDb,
-                                std::array<float, AudioAnalyzer::numBands>& appliedDb) const noexcept
-    {
-        matchProcessor.copyMatchEqDiagnostics(sourceDb, referenceDb, differenceDb, requestedDb, appliedDb);
-    }
+     void copyMatchEqDiagnostics(std::array<float, AudioAnalyzer::numBands>& sourceDb,
+                                 std::array<float, AudioAnalyzer::numBands>& referenceDb,
+                                 std::array<float, AudioAnalyzer::numBands>& differenceDb,
+                                 std::array<float, AudioAnalyzer::numBands>& requestedDb,
+                                 std::array<float, AudioAnalyzer::numBands>& appliedDb) const noexcept
+     {
+         matchProcessor.copyMatchEqDiagnostics(sourceDb, referenceDb, differenceDb, requestedDb, appliedDb);
+     }
 
-    void copyMidSideSignalDiagnostics(std::array<float, MatchProcessor::numDiagnosticBands>& midInputDb,
+     void copyTrackBandDiagnostics(
+         std::array<int, AudioAnalyzer::numBands>& status,
+         std::array<float, AudioAnalyzer::numBands>& fullDifferenceDb,
+         std::array<float, AudioAnalyzer::numBands>& amountTargetDb,
+         std::array<float, AudioAnalyzer::numBands>& normalisedResponseDb,
+         std::array<float, AudioAnalyzer::numBands>& activeTargetDb,
+         std::array<float, AudioAnalyzer::numBands>& residualDb,
+         std::array<float, AudioAnalyzer::numBands>& permanentCapDb) const noexcept
+     {
+         matchProcessor.copyTrackBandDiagnostics(status, fullDifferenceDb, amountTargetDb,
+                                                 normalisedResponseDb, activeTargetDb,
+                                                 residualDb, permanentCapDb);
+     }
+
+     void copyMidSideSignalDiagnostics(std::array<float, MatchProcessor::numDiagnosticBands>& midInputDb,
                                       std::array<float, MatchProcessor::numDiagnosticBands>& midOutputDb,
                                       std::array<float, MatchProcessor::numDiagnosticBands>& sideInputDb,
                                       std::array<float, MatchProcessor::numDiagnosticBands>& sideOutputDb) const noexcept
