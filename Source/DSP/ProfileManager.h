@@ -19,8 +19,8 @@ public:
         juce::String description;
         bool isMaster = false;
         bool isUserCreated = false;
-        std::array<float, numBands> targetMidDb{};
-        std::array<float, numBands> targetSideDb{};
+        std::array<float, numBands> targetStereoDb{};
+        std::array<float, numBands> targetWidthDb{};
         int analyzedTrackCount = 0;
         int totalTrackCount = 0;
         int analyzedFrames = 0;
@@ -68,7 +68,7 @@ public:
     }
 
     bool addUserProfile(const juce::String& profileName, const juce::String& profileDescription,
-        const std::array<float, numBands>& midDb, const std::array<float, numBands>& sideDb,
+        const std::array<float, numBands>& stereoDb, const std::array<float, numBands>& widthDb,
         juce::StringArray sourceTrackNames = {}, juce::StringArray skippedTrackDetails = {},
         int analyzedFrames = 0, int totalTrackCount = 0)
     {
@@ -85,8 +85,8 @@ public:
         profile.description = profileDescription.trim();
         profile.isMaster = true;
         profile.isUserCreated = true;
-        profile.targetMidDb = midDb;
-        profile.targetSideDb = sideDb;
+        profile.targetStereoDb = stereoDb;
+        profile.targetWidthDb = widthDb;
         profile.sourceTrackNames = std::move(sourceTrackNames);
         profile.skippedTrackDetails = std::move(skippedTrackDetails);
         profile.analyzedTrackCount = profile.sourceTrackNames.size();
@@ -99,7 +99,7 @@ public:
         for (int band = 0; band < numBands; ++band)
         {
             const auto i = static_cast<size_t>(band);
-            if (!std::isfinite(profile.targetMidDb[i]) || !std::isfinite(profile.targetSideDb[i]))
+            if (!std::isfinite(profile.targetStereoDb[i]) || !std::isfinite(profile.targetWidthDb[i]))
                 return false;
         }
 
@@ -137,18 +137,16 @@ private:
                     break;
                 }
             }
-            p.targetMidDb[static_cast<size_t>(b)] = val;
+            p.targetStereoDb[static_cast<size_t>(b)] = val;
             meanSum += static_cast<double>(val);
             const float normB = pos / static_cast<float>(numBands - 1);
-            const float sideOffset = sideLowDb + (sideHighDb - sideLowDb) * (normB * normB);
-            p.targetSideDb[static_cast<size_t>(b)] = val + sideOffset;
+            p.targetWidthDb[static_cast<size_t>(b)] = sideLowDb + (sideHighDb - sideLowDb) * (normB * normB);
         }
 
         const float meanDb = static_cast<float>(meanSum / static_cast<double>(numBands));
         for (int b = 0; b < numBands; ++b)
         {
-            p.targetMidDb[static_cast<size_t>(b)] -= meanDb;
-            p.targetSideDb[static_cast<size_t>(b)] -= meanDb;
+            p.targetStereoDb[static_cast<size_t>(b)] -= meanDb;
         }
         return p;
     }
@@ -188,8 +186,8 @@ private:
             for (int b = 0; b < numBands; ++b)
             {
                 const auto i = static_cast<size_t>(b);
-                node->setAttribute("mid" + juce::String(b), static_cast<double>(profile.targetMidDb[i]));
-                node->setAttribute("side" + juce::String(b), static_cast<double>(profile.targetSideDb[i]));
+                node->setAttribute("stereo" + juce::String(b), static_cast<double>(profile.targetStereoDb[i]));
+                node->setAttribute("width" + juce::String(b), static_cast<double>(profile.targetWidthDb[i]));
             }
         };
 
@@ -241,22 +239,22 @@ private:
             bool valid = true;
             for (int b = 0; b < numBands; ++b)
             {
-                const auto midName = "mid" + juce::String(b);
-                const auto sideName = "side" + juce::String(b);
-                if (!node->hasAttribute(midName) || !node->hasAttribute(sideName))
+                const auto stereoName = "stereo" + juce::String(b);
+                const auto widthName = "width" + juce::String(b);
+                if (!node->hasAttribute(stereoName) || !node->hasAttribute(widthName))
                 {
                     valid = false;
                     break;
                 }
-                const double mid = node->getDoubleAttribute(midName);
-                const double side = node->getDoubleAttribute(sideName);
-                if (!std::isfinite(mid) || !std::isfinite(side))
+                const double stereo = node->getDoubleAttribute(stereoName);
+                const double width = node->getDoubleAttribute(widthName);
+                if (!std::isfinite(stereo) || !std::isfinite(width))
                 {
                     valid = false;
                     break;
                 }
-                profile.targetMidDb[static_cast<size_t>(b)] = static_cast<float>(mid);
-                profile.targetSideDb[static_cast<size_t>(b)] = static_cast<float>(side);
+                profile.targetStereoDb[static_cast<size_t>(b)] = static_cast<float>(stereo);
+                profile.targetWidthDb[static_cast<size_t>(b)] = static_cast<float>(width);
             }
             if (valid)
                 userProfiles[static_cast<size_t>(loaded++)] = std::move(profile);
