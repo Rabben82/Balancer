@@ -475,7 +475,7 @@ void BalancerAudioProcessorEditor::timerCallback()
 		+ " | HIGH " + signedDb(highCorrection)
 		+ "\nMATCH INPUT " + juce::String(effectiveMatchAmount, 1) + "%"
 		+ " | L/R EQ DIFF " + juce::String(matchEqLrResponseDifferenceDb, 4) + " dB"
-		+ "\nPROFILE SHAPE dB: SRC=LEARNED, REF=SELECTED, DIFF=REF-SRC, REM=DIFF-APP"
+		+ "\nPROFILE SHAPE dB: SRC=LEARNED REF=PROFILE DIFF=REF-SRC Q=REQ A=EQ RESPONSE X=EST.REM"
 		+ "\n" + eqDiagnosticLines
 		+ "\n" + signalDiagnosticLines,
 		juce::dontSendNotification);
