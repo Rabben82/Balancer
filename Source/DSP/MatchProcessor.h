@@ -114,6 +114,13 @@ private:
 public:
     static constexpr int numBands = AudioAnalyzer::numBands;
 
+    // Keep the continuously running diagnostic FFT lightweight. The actual
+    // Learn/profile analysis retains its higher 32768-sample resolution.
+    static constexpr int diagnosticFftOrder = 12; // 4096 samples
+    static constexpr int diagnosticFftSize = 1 << diagnosticFftOrder;
+    static constexpr int diagnosticHopSize = diagnosticFftSize / 2;
+    static constexpr int diagnosticNumBins = diagnosticFftSize / 2;
+
     float getMatchAmountPct() const noexcept { return diagnosticMatchAmountPct.load(std::memory_order_relaxed); }
     float getMatchEqLrResponseDifferenceDb() const noexcept { return diagnosticMatchEqLrResponseDifferenceDb.load(std::memory_order_relaxed); }
     float getStereoLowCorrectionDb() const noexcept { return diagnosticLowCorrectionDb.load(std::memory_order_relaxed); }
@@ -189,8 +196,8 @@ public:
             diagnosticAppliedStereoResponseDb[idx].store(0.0f, std::memory_order_relaxed);
         }
 
-        const double diagnosticBinWidth = sampleRate / static_cast<double>(AudioAnalyzer::fftSize);
-        for (int k = 1; k < AudioAnalyzer::numBins; ++k)
+        const double diagnosticBinWidth = sampleRate / static_cast<double>(diagnosticFftSize);
+        for (int k = 1; k < diagnosticNumBins; ++k)
         {
             const float frequency = static_cast<float>(k * diagnosticBinWidth);
             int bestBand = 0;
@@ -652,21 +659,21 @@ private:
         const auto wi = static_cast<size_t>(diagnosticWritePosition);
         diagnosticInputMidRing[wi] = inMid; diagnosticInputSideRing[wi] = inSide;
         diagnosticOutputMidRing[wi] = outMid; diagnosticOutputSideRing[wi] = outSide;
-        diagnosticWritePosition = (diagnosticWritePosition + 1) & (AudioAnalyzer::fftSize - 1);
+        diagnosticWritePosition = (diagnosticWritePosition + 1) & (diagnosticFftSize - 1);
         ++diagnosticSamplesSinceHop; ++diagnosticCollectedSamples;
-        if (diagnosticSamplesSinceHop >= AudioAnalyzer::hopSize)
+        if (diagnosticSamplesSinceHop >= diagnosticHopSize)
         {
             diagnosticSamplesSinceHop = 0;
-            if (diagnosticCollectedSamples >= AudioAnalyzer::fftSize) analyzeActualSpectrumFrame();
+            if (diagnosticCollectedSamples >= diagnosticFftSize) analyzeActualSpectrumFrame();
         }
     }
 
     void analyzeActualSpectrumFrame() noexcept
     {
         double framePower = 0.0;
-        for (int i = 0; i < AudioAnalyzer::fftSize; ++i)
+        for (int i = 0; i < diagnosticFftSize; ++i)
         {
-            const auto ri = static_cast<size_t>((diagnosticWritePosition + i) & (AudioAnalyzer::fftSize - 1));
+            const auto ri = static_cast<size_t>((diagnosticWritePosition + i) & (diagnosticFftSize - 1));
             const float im = diagnosticInputMidRing[ri], is = diagnosticInputSideRing[ri];
             framePower += static_cast<double>(im * im + is * is);
             diagnosticInputMidFftData[static_cast<size_t>(i)] = im;
@@ -674,12 +681,12 @@ private:
             diagnosticOutputMidFftData[static_cast<size_t>(i)] = diagnosticOutputMidRing[ri];
             diagnosticOutputSideFftData[static_cast<size_t>(i)] = diagnosticOutputSideRing[ri];
         }
-        if (framePower / AudioAnalyzer::fftSize < 3.16e-7) return;
+        if (framePower / diagnosticFftSize < 3.16e-7) return;
 
-        auto runFft = [this](std::array<float, AudioAnalyzer::fftSize * 2>& data)
+        auto runFft = [this](std::array<float, diagnosticFftSize * 2>& data)
         {
-            std::fill(data.begin() + AudioAnalyzer::fftSize, data.end(), 0.0f);
-            diagnosticWindow.multiplyWithWindowingTable(data.data(), AudioAnalyzer::fftSize);
+            std::fill(data.begin() + diagnosticFftSize, data.end(), 0.0f);
+            diagnosticWindow.multiplyWithWindowingTable(data.data(), diagnosticFftSize);
             diagnosticFft.performRealOnlyForwardTransform(data.data(), true);
         };
         runFft(diagnosticInputMidFftData); runFft(diagnosticInputSideFftData);
@@ -687,7 +694,7 @@ private:
 
         std::array<double, numBands> inPower{}, outPower{};
         std::array<int, numBands> counts{};
-        for (int bin = 1; bin < AudioAnalyzer::numBins; ++bin)
+        for (int bin = 1; bin < diagnosticNumBins; ++bin)
         {
             const auto fi = static_cast<size_t>(2 * bin);
             const auto bi = static_cast<size_t>(diagnosticBinToBand[static_cast<size_t>(bin)]);
@@ -876,14 +883,14 @@ private:
     std::array<std::atomic<float>, numBands> diagnosticAppliedStereoResponseDb{};
     std::atomic<bool> diagnosticActualSpectrumReady{ false };
     std::array<std::atomic<float>, numBands> diagnosticActualInputShapeDb{}, diagnosticActualOutputShapeDb{};
-    std::array<int, AudioAnalyzer::numBins> diagnosticBinToBand{};
-    std::array<float, AudioAnalyzer::fftSize> diagnosticInputMidRing{}, diagnosticInputSideRing{}, diagnosticOutputMidRing{}, diagnosticOutputSideRing{};
-    std::array<float, AudioAnalyzer::fftSize * 2> diagnosticInputMidFftData{}, diagnosticInputSideFftData{}, diagnosticOutputMidFftData{}, diagnosticOutputSideFftData{};
+    std::array<int, diagnosticNumBins> diagnosticBinToBand{};
+    std::array<float, diagnosticFftSize> diagnosticInputMidRing{}, diagnosticInputSideRing{}, diagnosticOutputMidRing{}, diagnosticOutputSideRing{};
+    std::array<float, diagnosticFftSize * 2> diagnosticInputMidFftData{}, diagnosticInputSideFftData{}, diagnosticOutputMidFftData{}, diagnosticOutputSideFftData{};
     std::array<double, numBands> smoothedActualInputPower{}, smoothedActualOutputPower{};
     int diagnosticWritePosition = 0, diagnosticSamplesSinceHop = 0, diagnosticCollectedSamples = 0;
     bool diagnosticSpectrumInitialized = false;
-    juce::dsp::FFT diagnosticFft{ AudioAnalyzer::fftOrder };
-    juce::dsp::WindowingFunction<float> diagnosticWindow{ AudioAnalyzer::fftSize, juce::dsp::WindowingFunction<float>::hann, false };
+    juce::dsp::FFT diagnosticFft{ diagnosticFftOrder };
+    juce::dsp::WindowingFunction<float> diagnosticWindow{ diagnosticFftSize, juce::dsp::WindowingFunction<float>::hann, false };
     std::array<std::atomic<float>, numDiagnosticBands> diagnosticMidInputDb{};
     std::array<std::atomic<float>, numDiagnosticBands> diagnosticMidOutputDb{};
     std::array<std::atomic<float>, numDiagnosticBands> diagnosticSideInputDb{};
