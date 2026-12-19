@@ -89,13 +89,13 @@ public:
 		return profileManager.getProfileName(isMasterMode, index);
 	}
 
-	bool addUserProfile(const juce::String& name, const juce::String& description,
+	bool addUserProfile(bool isMasterMode, const juce::String& name, const juce::String& description,
 		const std::array<float, AudioAnalyzer::numBands>& stereoDb,
 		const std::array<float, AudioAnalyzer::numBands>& widthDb,
 		juce::StringArray sourceTrackNames = {}, juce::StringArray skippedTrackDetails = {},
 		int analyzedFrames = 0, int totalTrackCount = 0)
 	{
-		return profileManager.addUserProfile(name, description, stereoDb, widthDb,
+		return profileManager.addUserProfile(isMasterMode, name, description, stereoDb, widthDb,
 			std::move(sourceTrackNames), std::move(skippedTrackDetails),
 			analyzedFrames, totalTrackCount);
 	}
