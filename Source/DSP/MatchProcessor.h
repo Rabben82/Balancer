@@ -354,7 +354,7 @@ public:
                 }
             }
 
-            targetMidGainDb[idx] = targetMid;
+            targetStereoGainDb[idx] = targetMid;
             diagnosticRequestedMidGainDb[idx].store(targetMid, std::memory_order_relaxed);
         }
 
