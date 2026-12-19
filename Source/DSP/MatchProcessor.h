@@ -323,7 +323,14 @@ public:
                 {
                     const float tonalDifference =
                         targetProfile.targetStereoDb[idx] - learnedProfile.stereoDb[idx];
-                    targetStereo = juce::jlimit(-9.0f, 9.0f, tonalDifference * 0.75f) * matchScale;
+
+                    // Adaptive matching: ignore small differences that are unlikely
+                    // to be musically meaningful, then fade correction in smoothly.
+                    // This is applied independently per band, so already-matched
+                    // regions are not pushed further while other regions keep moving.
+                    const float meaningfulDifference = applyMatchTolerance(tonalDifference);
+                    targetStereo = juce::jlimit(-9.0f, 9.0f,
+                        meaningfulDifference * 0.75f) * matchScale;
                 }
 
                 // Compare the frequency-dependent Side/Mid ratio, not the
@@ -565,6 +572,27 @@ public:
     }
 
 private:
+    // Differences inside this range are treated as already matched.
+    // The following transition range fades correction in without a hard threshold.
+    static constexpr float matchToleranceDb = 0.75f;
+    static constexpr float matchToleranceTransitionDb = 0.75f;
+
+    static float applyMatchTolerance(float differenceDb) noexcept
+    {
+        const float magnitude = std::abs(differenceDb);
+        if (magnitude <= matchToleranceDb)
+            return 0.0f;
+
+        const float excess = magnitude - matchToleranceDb;
+        const float transition = juce::jlimit(
+            0.0f, 1.0f, excess / matchToleranceTransitionDb);
+
+        // Smoothstep has zero slope at the start and a continuous slope at the end.
+        const float smoothTransition = transition * transition * (3.0f - 2.0f * transition);
+        const float correctedMagnitude = excess * smoothTransition;
+        return std::copysign(correctedMagnitude, differenceDb);
+    }
+
     void updateAllFilters(bool immediate) noexcept
     {
         constexpr float bandQ = 3.6f;
