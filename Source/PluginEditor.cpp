@@ -407,6 +407,13 @@ void BalancerAudioProcessorEditor::timerCallback()
 		const auto prefix = value > 0.05f ? "+" : "";
 		return prefix + juce::String(value, 1);
 	};
+	std::array<float, AudioAnalyzer::numBands> sourceEqDb{};
+	std::array<float, AudioAnalyzer::numBands> referenceEqDb{};
+	std::array<float, AudioAnalyzer::numBands> differenceEqDb{};
+	std::array<float, AudioAnalyzer::numBands> requestedEqDb{};
+	std::array<float, AudioAnalyzer::numBands> appliedEqDb{};
+	engine.copyMatchEqDiagnostics(sourceEqDb, referenceEqDb, differenceEqDb,
+	                              requestedEqDb, appliedEqDb);
 	std::array<float, AudioAnalyzer::numBands> actualInputShapeDb{};
 	std::array<float, AudioAnalyzer::numBands> actualOutputShapeDb{};
 	engine.copyActualSpectrumDiagnostics(actualInputShapeDb, actualOutputShapeDb);
@@ -418,8 +425,7 @@ void BalancerAudioProcessorEditor::timerCallback()
 	std::array<float, MatchProcessor::numDiagnosticBands> sideOutputDb{};
 	engine.copyMidSideSignalDiagnostics(midInputDb, midOutputDb, sideInputDb, sideOutputDb);
 
-	// Profile values are mean-normalized spectral shape values, not absolute track levels.
-	// REM is estimated as profile difference minus the complete EQ response at each band center.
+	// IN and OUT are measured normalized spectra; REF is the selected normalized profile.
 	juce::String eqDiagnosticLines = "BAND  IN  OUT  REF  ERR (dB)";
 	for (int row = 0; row < 16; ++row)
 	{
