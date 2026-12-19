@@ -17,16 +17,23 @@ public:
 		capturedSamples = 0;
 
 		outputGainSmoothed.reset(sampleRate, 0.020);   // 20 ms ramp
-		autoGainDbSmoothed.reset(sampleRate, 0.250);   // 250 ms mjuk utjämning för Auto Gain
 		bypassMixSmoothed.reset(sampleRate, 0.015);    // 15 ms klickfri crossfade
 
 		outputGainSmoothed.setCurrentAndTargetValue(1.0f);
-		autoGainDbSmoothed.setCurrentAndTargetValue(0.0f);
+		autoGainDbCurrent = 0.0f;
 		bypassMixSmoothed.setCurrentAndTargetValue(1.0f); // 1.0 = aktiv, 0.0 = bypassed
 
-		// Tidskonstant för ~300 ms RMS envelope follower
-		const double tauSeconds = 0.300;
-		rmsCoeff = static_cast<float>(1.0 - std::exp(-1.0 / (sampleRate * tauSeconds)));
+		// Längre RMS-fönster gör Auto Gain mindre känslig för korta fills och luckor.
+		const double rmsTauSeconds = 1.000;
+		rmsCoeff = static_cast<float>(1.0 - std::exp(-1.0 / (sampleRate * rmsTauSeconds)));
+
+		// Asymmetrisk, sample-baserad gain-utjämning. Till skillnad från
+		// SmoothedValue som får ett nytt mål varje sample jagar denna inte
+		// om rampen vid varje liten förändring i RMS-mätningen.
+		const double autoGainAttackSeconds = 0.800;
+		const double autoGainReleaseSeconds = 1.500;
+		autoGainAttackCoeff = static_cast<float>(std::exp(-1.0 / (sampleRate * autoGainAttackSeconds)));
+		autoGainReleaseCoeff = static_cast<float>(std::exp(-1.0 / (sampleRate * autoGainReleaseSeconds)));
 
 		// Tidskonstant för UI-mätare (~250 ms falltid)
 		meterReleaseCoeff = static_cast<float>(std::exp(-1.0 / (sampleRate * 0.250)));
@@ -41,6 +48,7 @@ public:
 		inMeanSquare = 0.0f;
 		outMeanSquare = 0.0f;
 		heldAutoDb = 0.0f;
+		autoGainDbCurrent = 0.0f;
 		inMeterEnvL = 0.0f;
 		inMeterEnvR = 0.0f;
 		outMeterEnvL = 0.0f;
@@ -78,7 +86,7 @@ public:
 		const int dryChannels = dryBuffer.getNumChannels();
 		const float invChannels = 1.0f / static_cast<float>(numChannels);
 
-		float latestCompDb = autoGainDbSmoothed.getCurrentValue();
+		float latestCompDb = autoGainDbCurrent;
 
 		for (int i = 0; i < numSamples; ++i)
 		{
@@ -112,8 +120,13 @@ public:
 				heldAutoDb = juce::jlimit(-12.0f, 12.0f, inDb - outDb);
 			}
 
-			autoGainDbSmoothed.setTargetValue(heldAutoDb);
-			latestCompDb = autoGainDbSmoothed.getNextValue();
+			// Följ målvärdet kontinuerligt utan att starta om en ramp varje sample.
+			// Gainökning går något snabbare än återgång, men båda är avsiktligt långsamma.
+			const float smoothingCoeff = heldAutoDb > autoGainDbCurrent
+				? autoGainAttackCoeff
+				: autoGainReleaseCoeff;
+			autoGainDbCurrent = heldAutoDb + smoothingCoeff * (autoGainDbCurrent - heldAutoDb);
+			latestCompDb = autoGainDbCurrent;
 
 			const float autoGainLinear = juce::Decibels::decibelsToGain(latestCompDb);
 			const float outGainLinear = outputGainSmoothed.getNextValue();
@@ -194,10 +207,12 @@ private:
 	int capturedSamples = 0;
 
 	juce::SmoothedValue<float, juce::ValueSmoothingTypes::Multiplicative> outputGainSmoothed;
-	juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> autoGainDbSmoothed;
 	juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> bypassMixSmoothed;
 
 	float rmsCoeff = 0.001f;
+	float autoGainAttackCoeff = 0.999f;
+	float autoGainReleaseCoeff = 0.9995f;
+	float autoGainDbCurrent = 0.0f;
 	float meterReleaseCoeff = 0.999f;
 	float inMeanSquare = 0.0f;
 	float outMeanSquare = 0.0f;
