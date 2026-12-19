@@ -126,6 +126,16 @@ public:
     float getMeasuredHighBandDeltaDb() const noexcept { return diagnosticHighBandDeltaDb.load(std::memory_order_relaxed); }
     bool hasMeasuredLowBandSignal() const noexcept { return diagnosticHasLowBandSignal.load(std::memory_order_relaxed); }
     bool hasMeasuredHighBandSignal() const noexcept { return diagnosticHasHighBandSignal.load(std::memory_order_relaxed); }
+    bool hasActualSpectrumDiagnostics() const noexcept { return diagnosticActualSpectrumReady.load(std::memory_order_relaxed); }
+    void copyActualSpectrumDiagnostics(std::array<float, numBands>& inputDb, std::array<float, numBands>& outputDb) const noexcept
+    {
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            inputDb[index] = diagnosticActualInputShapeDb[index].load(std::memory_order_relaxed);
+            outputDb[index] = diagnosticActualOutputShapeDb[index].load(std::memory_order_relaxed);
+        }
+    }
 
     void copyMatchEqDiagnostics(std::array<float, numBands>& sourceDb,
                                 std::array<float, numBands>& referenceDb,
@@ -177,6 +187,20 @@ public:
             targetStereoGainDb[idx] = smoothedStereoGainDb[idx] = 0.0f;
             diagnosticRequestedStereoGainDb[idx].store(0.0f, std::memory_order_relaxed);
             diagnosticAppliedStereoResponseDb[idx].store(0.0f, std::memory_order_relaxed);
+        }
+
+        const double diagnosticBinWidth = sampleRate / static_cast<double>(AudioAnalyzer::fftSize);
+        for (int k = 1; k < AudioAnalyzer::numBins; ++k)
+        {
+            const float frequency = static_cast<float>(k * diagnosticBinWidth);
+            int bestBand = 0;
+            float bestDistance = std::abs(std::log2(juce::jmax(1.0f, frequency) / AudioAnalyzer::getBandCenterFrequency(0)));
+            for (int band = 1; band < numBands; ++band)
+            {
+                const float distance = std::abs(std::log2(juce::jmax(1.0f, frequency) / AudioAnalyzer::getBandCenterFrequency(band)));
+                if (distance < bestDistance) { bestDistance = distance; bestBand = band; }
+            }
+            diagnosticBinToBand[static_cast<size_t>(k)] = bestBand;
         }
 
         const auto makeOmega = [this](double frequency, float& cosine, float& sine)
@@ -301,6 +325,16 @@ public:
         for (auto& value : smoothedSideInputPower) value = 0.0f;
         for (auto& value : smoothedSideOutputPower) value = 0.0f;
         diagnosticPowerInitialized = false;
+        diagnosticInputMidRing.fill(0.0f); diagnosticInputSideRing.fill(0.0f);
+        diagnosticOutputMidRing.fill(0.0f); diagnosticOutputSideRing.fill(0.0f);
+        diagnosticInputMidFftData.fill(0.0f); diagnosticInputSideFftData.fill(0.0f);
+        diagnosticOutputMidFftData.fill(0.0f); diagnosticOutputSideFftData.fill(0.0f);
+        diagnosticWritePosition = diagnosticSamplesSinceHop = diagnosticCollectedSamples = 0;
+        diagnosticSpectrumInitialized = false;
+        diagnosticActualSpectrumReady.store(false, std::memory_order_relaxed);
+        smoothedActualInputPower.fill(0.0); smoothedActualOutputPower.fill(0.0);
+        for (auto& value : diagnosticActualInputShapeDb) value.store(0.0f, std::memory_order_relaxed);
+        for (auto& value : diagnosticActualOutputShapeDb) value.store(0.0f, std::memory_order_relaxed);
     }
 
     void process(juce::AudioBuffer<float>& buffer,
@@ -475,6 +509,11 @@ public:
             float mid = 0.5f * (processedLeft + processedRight);
             float side = right != nullptr ? 0.5f * (processedLeft - processedRight) : 0.0f;
 
+            // Diagnostic-only FFT: real input versus signal after tonal Match EQ,
+            // before Stereo Match, Tilt and Auto Gain. Uses Learn's FFT band mapping.
+            if (learnedProfile.isValid)
+                pushActualSpectrumSample(inputMid, inputSide, mid, side);
+
             // Measure Mid after the common stereo Match EQ, before Stereo Match and Tilt.
             for (int band = 0; band < numDiagnosticBands; ++band)
             {
@@ -608,6 +647,95 @@ public:
     }
 
 private:
+    void pushActualSpectrumSample(float inMid, float inSide, float outMid, float outSide) noexcept
+    {
+        const auto wi = static_cast<size_t>(diagnosticWritePosition);
+        diagnosticInputMidRing[wi] = inMid; diagnosticInputSideRing[wi] = inSide;
+        diagnosticOutputMidRing[wi] = outMid; diagnosticOutputSideRing[wi] = outSide;
+        diagnosticWritePosition = (diagnosticWritePosition + 1) & (AudioAnalyzer::fftSize - 1);
+        ++diagnosticSamplesSinceHop; ++diagnosticCollectedSamples;
+        if (diagnosticSamplesSinceHop >= AudioAnalyzer::hopSize)
+        {
+            diagnosticSamplesSinceHop = 0;
+            if (diagnosticCollectedSamples >= AudioAnalyzer::fftSize) analyzeActualSpectrumFrame();
+        }
+    }
+
+    void analyzeActualSpectrumFrame() noexcept
+    {
+        double framePower = 0.0;
+        for (int i = 0; i < AudioAnalyzer::fftSize; ++i)
+        {
+            const auto ri = static_cast<size_t>((diagnosticWritePosition + i) & (AudioAnalyzer::fftSize - 1));
+            const float im = diagnosticInputMidRing[ri], is = diagnosticInputSideRing[ri];
+            framePower += static_cast<double>(im * im + is * is);
+            diagnosticInputMidFftData[static_cast<size_t>(i)] = im;
+            diagnosticInputSideFftData[static_cast<size_t>(i)] = is;
+            diagnosticOutputMidFftData[static_cast<size_t>(i)] = diagnosticOutputMidRing[ri];
+            diagnosticOutputSideFftData[static_cast<size_t>(i)] = diagnosticOutputSideRing[ri];
+        }
+        if (framePower / AudioAnalyzer::fftSize < 3.16e-7) return;
+
+        auto runFft = [this](std::array<float, AudioAnalyzer::fftSize * 2>& data)
+        {
+            std::fill(data.begin() + AudioAnalyzer::fftSize, data.end(), 0.0f);
+            diagnosticWindow.multiplyWithWindowingTable(data.data(), AudioAnalyzer::fftSize);
+            diagnosticFft.performRealOnlyForwardTransform(data.data(), true);
+        };
+        runFft(diagnosticInputMidFftData); runFft(diagnosticInputSideFftData);
+        runFft(diagnosticOutputMidFftData); runFft(diagnosticOutputSideFftData);
+
+        std::array<double, numBands> inPower{}, outPower{};
+        std::array<int, numBands> counts{};
+        for (int bin = 1; bin < AudioAnalyzer::numBins; ++bin)
+        {
+            const auto fi = static_cast<size_t>(2 * bin);
+            const auto bi = static_cast<size_t>(diagnosticBinToBand[static_cast<size_t>(bin)]);
+            auto powerAt = [fi](const auto& data)
+            {
+                const double re = data[fi], im = data[fi + 1];
+                return re * re + im * im;
+            };
+            inPower[bi] += powerAt(diagnosticInputMidFftData) + powerAt(diagnosticInputSideFftData);
+            outPower[bi] += powerAt(diagnosticOutputMidFftData) + powerAt(diagnosticOutputSideFftData);
+            ++counts[bi];
+        }
+
+        constexpr double alpha = 0.12;
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto i = static_cast<size_t>(band);
+            const double norm = counts[i] > 0 ? 1.0 / counts[i] : 1.0;
+            const double ip = inPower[i] * norm, op = outPower[i] * norm;
+            if (!diagnosticSpectrumInitialized) { smoothedActualInputPower[i] = ip; smoothedActualOutputPower[i] = op; }
+            else
+            {
+                smoothedActualInputPower[i] += alpha * (ip - smoothedActualInputPower[i]);
+                smoothedActualOutputPower[i] += alpha * (op - smoothedActualOutputPower[i]);
+            }
+        }
+        diagnosticSpectrumInitialized = true;
+
+        std::array<float, numBands> inDb{}, outDb{};
+        double inSum = 0.0, outSum = 0.0;
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto i = static_cast<size_t>(band);
+            inDb[i] = static_cast<float>(10.0 * std::log10(juce::jmax(1.0e-12, smoothedActualInputPower[i])));
+            outDb[i] = static_cast<float>(10.0 * std::log10(juce::jmax(1.0e-12, smoothedActualOutputPower[i])));
+            inSum += inDb[i]; outSum += outDb[i];
+        }
+        const float inMean = static_cast<float>(inSum / numBands);
+        const float outMean = static_cast<float>(outSum / numBands);
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto i = static_cast<size_t>(band);
+            diagnosticActualInputShapeDb[i].store(inDb[i] - inMean, std::memory_order_relaxed);
+            diagnosticActualOutputShapeDb[i].store(outDb[i] - outMean, std::memory_order_relaxed);
+        }
+        diagnosticActualSpectrumReady.store(true, std::memory_order_relaxed);
+    }
+
     // Differences inside this range are treated as already matched.
     // The following transition range fades correction in without a hard threshold.
     static constexpr float matchToleranceDb = 0.75f;
@@ -746,6 +874,16 @@ private:
     std::array<std::atomic<float>, numBands> diagnosticDifferenceStereoDb{};
     std::array<std::atomic<float>, numBands> diagnosticRequestedStereoGainDb{};
     std::array<std::atomic<float>, numBands> diagnosticAppliedStereoResponseDb{};
+    std::atomic<bool> diagnosticActualSpectrumReady{ false };
+    std::array<std::atomic<float>, numBands> diagnosticActualInputShapeDb{}, diagnosticActualOutputShapeDb{};
+    std::array<int, AudioAnalyzer::numBins> diagnosticBinToBand{};
+    std::array<float, AudioAnalyzer::fftSize> diagnosticInputMidRing{}, diagnosticInputSideRing{}, diagnosticOutputMidRing{}, diagnosticOutputSideRing{};
+    std::array<float, AudioAnalyzer::fftSize * 2> diagnosticInputMidFftData{}, diagnosticInputSideFftData{}, diagnosticOutputMidFftData{}, diagnosticOutputSideFftData{};
+    std::array<double, numBands> smoothedActualInputPower{}, smoothedActualOutputPower{};
+    int diagnosticWritePosition = 0, diagnosticSamplesSinceHop = 0, diagnosticCollectedSamples = 0;
+    bool diagnosticSpectrumInitialized = false;
+    juce::dsp::FFT diagnosticFft{ AudioAnalyzer::fftOrder };
+    juce::dsp::WindowingFunction<float> diagnosticWindow{ AudioAnalyzer::fftSize, juce::dsp::WindowingFunction<float>::hann, false };
     std::array<std::atomic<float>, numDiagnosticBands> diagnosticMidInputDb{};
     std::array<std::atomic<float>, numDiagnosticBands> diagnosticMidOutputDb{};
     std::array<std::atomic<float>, numDiagnosticBands> diagnosticSideInputDb{};
