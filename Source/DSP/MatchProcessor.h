@@ -296,7 +296,8 @@ public:
                  const ProfileManager::ReferenceProfile& targetProfile,
                  float matchAmountPct,
                  float stereoMatchPct,
-                 float tiltDb)
+                 float tiltDb,
+                 bool isMasterMode)
     {
         const int numChannels = buffer.getNumChannels();
         const int numSamples = buffer.getNumSamples();
@@ -336,7 +337,14 @@ public:
                     // This is applied independently per band, so already-matched
                     // regions are not pushed further while other regions keep moving.
                     const float meaningfulDifference = applyMatchTolerance(tonalDifference);
-                    targetStereo = juce::jlimit(-9.0f, 9.0f,
+                    // Track profiles need more headroom to transfer an instrument
+                    // character, while Master keeps its existing effective limit.
+                    constexpr float masterCorrectionLimitDb = 6.75f;
+                    constexpr float trackCorrectionLimitDb = 9.0f;
+                    const float correctionLimitDb = isMasterMode
+                        ? masterCorrectionLimitDb
+                        : trackCorrectionLimitDb;
+                    targetStereo = juce::jlimit(-correctionLimitDb, correctionLimitDb,
                         meaningfulDifference * 0.75f) * matchScale;
                 }
 
