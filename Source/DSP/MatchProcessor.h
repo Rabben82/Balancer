@@ -115,6 +115,7 @@ public:
     static constexpr int numBands = AudioAnalyzer::numBands;
 
     float getMatchAmountPct() const noexcept { return diagnosticMatchAmountPct.load(std::memory_order_relaxed); }
+    float getMatchEqLrResponseDifferenceDb() const noexcept { return diagnosticMatchEqLrResponseDifferenceDb.load(std::memory_order_relaxed); }
     float getStereoLowCorrectionDb() const noexcept { return diagnosticLowCorrectionDb.load(std::memory_order_relaxed); }
     float getStereoHighCorrectionDb() const noexcept { return diagnosticHighCorrectionDb.load(std::memory_order_relaxed); }
     bool hasLearnedStereoProfile() const noexcept { return diagnosticLearnedProfileValid.load(std::memory_order_relaxed); }
@@ -620,6 +621,7 @@ private:
         if (immediate || --diagnosticUpdateCounter <= 0)
         {
             diagnosticUpdateCounter = 70;
+            float maxLrDifferenceDb = 0.0f;
             for (int probeBand = 0; probeBand < numBands; ++probeBand)
             {
                 const auto probeIndex = static_cast<size_t>(probeBand);
@@ -628,12 +630,21 @@ private:
                 const float omega = static_cast<float>(
                     2.0 * juce::MathConstants<double>::pi * safeFrequency / sampleRate);
                 float combinedResponseDb = 0.0f;
+                float leftResponseDb = 0.0f;
+                float rightResponseDb = 0.0f;
                 for (int filterBand = 0; filterBand < numBands; ++filterBand)
-                    combinedResponseDb += leftMatchFilters[static_cast<size_t>(filterBand)].getMagnitudeDb(omega);
+                {
+                    const auto filterIndex = static_cast<size_t>(filterBand);
+                    leftResponseDb += leftMatchFilters[filterIndex].getMagnitudeDb(omega);
+                    rightResponseDb += rightMatchFilters[filterIndex].getMagnitudeDb(omega);
+                }
+                combinedResponseDb = leftResponseDb;
+                maxLrDifferenceDb = juce::jmax(maxLrDifferenceDb, std::abs(leftResponseDb - rightResponseDb));
 
                 diagnosticAppliedStereoResponseDb[probeIndex].store(
                     combinedResponseDb, std::memory_order_relaxed);
             }
+            diagnosticMatchEqLrResponseDifferenceDb.store(maxLrDifferenceDb, std::memory_order_relaxed);
         }
 
         if (immediate)
@@ -681,6 +692,7 @@ private:
     float tiltHighCosOmega = 0.0f, tiltHighSinOmega = 0.0f;
 
     std::atomic<float> diagnosticMatchAmountPct{ 0.0f };
+    std::atomic<float> diagnosticMatchEqLrResponseDifferenceDb{ 0.0f };
     std::atomic<float> diagnosticLowCorrectionDb{ 0.0f };
     std::atomic<float> diagnosticHighCorrectionDb{ 0.0f };
     std::atomic<bool> diagnosticLearnedProfileValid{ false };
