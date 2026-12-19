@@ -465,40 +465,64 @@ public:
 
         if (learnedProfile.isValid && !isMasterMode)
         {
-            // Iteratively fit the complete EQ response to the desired response.
-            // At each band center, all 32 filters contribute. The residual is
-            // therefore measured after summing their actual current responses,
-            // not inferred from the original profile difference alone.
+            // Learn and reference profiles are mean-normalized spectral shapes.
+            // The EQ response must be normalized in the same way before its
+            // residual can be compared with the profile difference.
+            // Otherwise a non-zero mean EQ response shifts every measured band
+            // and makes the feedback loop lock to the wrong target.
+            double desiredResponseSum = 0.0;
+            for (float response : desiredTrackResponseDb)
+                desiredResponseSum += response;
+            const float desiredResponseMean =
+                static_cast<float>(desiredResponseSum / numBands);
+
             constexpr float responseLockToleranceDb = 0.25f;
-            constexpr float responseCorrectionStep = 0.35f;
+            constexpr float responseCorrectionStep = 0.20f;
             constexpr float trackCorrectionLimitDb = 15.0f;
+
+            std::array<float, numBands> currentCombinedResponseDb{};
+            double currentResponseSum = 0.0;
+
+            // Sum the complete cascade response at every analysis-band center.
+            for (int band = 0; band < numBands; ++band)
+            {
+                const auto index = static_cast<size_t>(band);
+                const double safeFrequency = juce::jlimit(
+                    10.0, sampleRate * 0.45, static_cast<double>(centerFreqs[index]));
+                const float omega = static_cast<float>(
+                    2.0 * juce::MathConstants<double>::pi * safeFrequency / sampleRate);
+
+                float response = 0.0f;
+                for (int filterBand = 0; filterBand < numBands; ++filterBand)
+                    response += leftMatchFilters[static_cast<size_t>(filterBand)].getMagnitudeDb(omega);
+
+                currentCombinedResponseDb[index] = response;
+                currentResponseSum += response;
+            }
+
+            const float currentResponseMean =
+                static_cast<float>(currentResponseSum / numBands);
 
             for (int band = 0; band < numBands; ++band)
             {
                 const auto index = static_cast<size_t>(band);
                 if (!trackBandHasSignal[index])
                 {
-                    // No meaningful source energy: this band's own filter stays flat.
+                    // Do not create a tone in a band with effectively no source energy.
                     targetStereoGainDb[index] = 0.0f;
                     diagnosticRequestedStereoGainDb[index].store(0.0f, std::memory_order_relaxed);
                     continue;
                 }
 
-                const double safeFrequency = juce::jlimit(
-                    10.0, sampleRate * 0.45, static_cast<double>(centerFreqs[index]));
-                const float omega = static_cast<float>(
-                    2.0 * juce::MathConstants<double>::pi * safeFrequency / sampleRate);
+                const float desiredShapeChange =
+                    desiredTrackResponseDb[index] - desiredResponseMean;
+                const float appliedShapeChange =
+                    currentCombinedResponseDb[index] - currentResponseMean;
+                const float remainingDb = desiredShapeChange - appliedShapeChange;
 
-                float currentCombinedResponseDb = 0.0f;
-                for (int filterBand = 0; filterBand < numBands; ++filterBand)
-                    currentCombinedResponseDb +=
-                        leftMatchFilters[static_cast<size_t>(filterBand)].getMagnitudeDb(omega);
-
-                const float remainingDb =
-                    desiredTrackResponseDb[index] - currentCombinedResponseDb;
-
-                // Once the combined response is inside the lock tolerance,
-                // increasing Match cannot add more correction to this band.
+                // The lock is evaluated against the normalized, complete EQ
+                // response. A smaller correction step reduces interaction between
+                // neighboring overlapping filters and avoids chasing past target.
                 if (std::abs(remainingDb) <= responseLockToleranceDb)
                 {
                     targetStereoGainDb[index] = smoothedStereoGainDb[index];
