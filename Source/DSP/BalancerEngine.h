@@ -58,7 +58,8 @@ public:
 				targetProfile,
 				params.matchAmount,
 				params.stereoMatch,
-				params.tiltDb);
+				params.tiltDb,
+                params.isMasterMode);
 		}
 
 		// 4. Applicera Auto Gain, Output Gain och klickfri Bypass
