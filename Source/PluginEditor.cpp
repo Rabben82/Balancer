@@ -407,13 +407,6 @@ void BalancerAudioProcessorEditor::timerCallback()
 		const auto prefix = value > 0.05f ? "+" : "";
 		return prefix + juce::String(value, 1);
 	};
-	std::array<float, AudioAnalyzer::numBands> sourceEqDb{};
-	std::array<float, AudioAnalyzer::numBands> referenceEqDb{};
-	std::array<float, AudioAnalyzer::numBands> differenceEqDb{};
-	std::array<float, AudioAnalyzer::numBands> requestedEqDb{};
-	std::array<float, AudioAnalyzer::numBands> appliedEqDb{};
-	engine.copyMatchEqDiagnostics(sourceEqDb, referenceEqDb, differenceEqDb,
-	                              requestedEqDb, appliedEqDb);
 	std::array<float, AudioAnalyzer::numBands> actualInputShapeDb{};
 	std::array<float, AudioAnalyzer::numBands> actualOutputShapeDb{};
 	engine.copyActualSpectrumDiagnostics(actualInputShapeDb, actualOutputShapeDb);
