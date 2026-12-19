@@ -32,8 +32,10 @@ public:
 		// om rampen vid varje liten förändring i RMS-mätningen.
 		const double autoGainAttackSeconds = 0.800;
 		const double autoGainReleaseSeconds = 1.500;
+		const double autoGainDisableSeconds = 0.030;
 		autoGainAttackCoeff = static_cast<float>(std::exp(-1.0 / (sampleRate * autoGainAttackSeconds)));
 		autoGainReleaseCoeff = static_cast<float>(std::exp(-1.0 / (sampleRate * autoGainReleaseSeconds)));
+		autoGainDisableCoeff = static_cast<float>(std::exp(-1.0 / (sampleRate * autoGainDisableSeconds)));
 
 		// Tidskonstant för UI-mätare (~250 ms falltid)
 		meterReleaseCoeff = static_cast<float>(std::exp(-1.0 / (sampleRate * 0.250)));
@@ -122,9 +124,9 @@ public:
 
 			// Följ målvärdet kontinuerligt utan att starta om en ramp varje sample.
 			// Gainökning går något snabbare än återgång, men båda är avsiktligt långsamma.
-			const float smoothingCoeff = heldAutoDb > autoGainDbCurrent
-				? autoGainAttackCoeff
-				: autoGainReleaseCoeff;
+			const float smoothingCoeff = !autoGainEnabled
+				? autoGainDisableCoeff
+				: (heldAutoDb > autoGainDbCurrent ? autoGainAttackCoeff : autoGainReleaseCoeff);
 			autoGainDbCurrent = heldAutoDb + smoothingCoeff * (autoGainDbCurrent - heldAutoDb);
 			latestCompDb = autoGainDbCurrent;
 
@@ -212,6 +214,7 @@ private:
 	float rmsCoeff = 0.001f;
 	float autoGainAttackCoeff = 0.999f;
 	float autoGainReleaseCoeff = 0.9995f;
+	float autoGainDisableCoeff = 0.999f;
 	float autoGainDbCurrent = 0.0f;
 	float meterReleaseCoeff = 0.999f;
 	float inMeanSquare = 0.0f;
