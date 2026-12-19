@@ -127,7 +127,7 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 			}
 		}
 
-		if (!engine.addUserProfile(name, description, result.midDb, result.sideDb,
+		if (!engine.addUserProfile(name, description, result.stereoDb, result.widthDb,
 			acceptedTrackNames, skippedTrackDetails, analyzedFrames,
 			static_cast<int>(result.tracks.size())))
 			return false;
