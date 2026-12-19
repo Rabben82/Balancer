@@ -100,7 +100,8 @@ public:
 			analyzedFrames, totalTrackCount);
 	}
 
-	// Diagnostik för Stereo Match (atomiska snapshots från audio-tråden).
+	// Diagnostik för Match Amount och Stereo Match (atomiska snapshots från audio-tråden).
+	float getMatchAmountPct() const noexcept { return matchProcessor.getMatchAmountPct(); }
 	float getStereoLowCorrectionDb() const noexcept { return matchProcessor.getStereoLowCorrectionDb(); }
 	float getStereoHighCorrectionDb() const noexcept { return matchProcessor.getStereoHighCorrectionDb(); }
 	bool hasLearnedStereoProfile() const noexcept { return matchProcessor.hasLearnedStereoProfile(); }
