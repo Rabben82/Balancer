@@ -131,8 +131,8 @@ public:
         for (int band = 0; band < numBands; ++band)
         {
             const auto index = static_cast<size_t>(band);
-            requestedDb[index] = diagnosticRequestedMidGainDb[index].load(std::memory_order_relaxed);
-            appliedDb[index] = diagnosticAppliedMidResponseDb[index].load(std::memory_order_relaxed);
+            requestedDb[index] = diagnosticRequestedStereoGainDb[index].load(std::memory_order_relaxed);
+            appliedDb[index] = diagnosticAppliedStereoResponseDb[index].load(std::memory_order_relaxed);
         }
     }
 
@@ -167,8 +167,8 @@ public:
             bandCosOmega[idx] = static_cast<float>(std::cos(omega));
             bandSinOmega[idx] = static_cast<float>(std::sin(omega));
             targetStereoGainDb[idx] = smoothedStereoGainDb[idx] = 0.0f;
-            diagnosticRequestedMidGainDb[idx].store(0.0f, std::memory_order_relaxed);
-            diagnosticAppliedMidResponseDb[idx].store(0.0f, std::memory_order_relaxed);
+            diagnosticRequestedStereoGainDb[idx].store(0.0f, std::memory_order_relaxed);
+            diagnosticAppliedStereoResponseDb[idx].store(0.0f, std::memory_order_relaxed);
         }
 
         const auto makeOmega = [this](double frequency, float& cosine, float& sine)
@@ -260,9 +260,9 @@ public:
         tiltHighSide.reset();
 
         smoothedStereoGainDb.fill(0.0f);
-        for (auto& value : diagnosticRequestedMidGainDb)
+        for (auto& value : diagnosticRequestedStereoGainDb)
             value.store(0.0f, std::memory_order_relaxed);
-        for (auto& value : diagnosticAppliedMidResponseDb)
+        for (auto& value : diagnosticAppliedStereoResponseDb)
             value.store(0.0f, std::memory_order_relaxed);
         smoothedSideLowGainDb = smoothedSideHighGainDb = 0.0f;
         targetSideLowGainDb = targetSideHighGainDb = 0.0f;
@@ -315,7 +315,7 @@ public:
         for (int b = 0; b < numBands; ++b)
         {
             const auto idx = static_cast<size_t>(b);
-            float targetMid = 0.0f;
+            float targetStereo = 0.0f;
 
             if (learnedProfile.isValid)
             {
@@ -323,7 +323,7 @@ public:
                 {
                     const float tonalDifference =
                         targetProfile.targetStereoDb[idx] - learnedProfile.stereoDb[idx];
-                    targetMid = juce::jlimit(-9.0f, 9.0f, tonalDifference * 0.75f) * matchScale;
+                    targetStereo = juce::jlimit(-9.0f, 9.0f, tonalDifference * 0.75f) * matchScale;
                 }
 
                 // Compare the frequency-dependent Side/Mid ratio, not the
@@ -354,8 +354,8 @@ public:
                 }
             }
 
-            targetStereoGainDb[idx] = targetMid;
-            diagnosticRequestedMidGainDb[idx].store(targetMid, std::memory_order_relaxed);
+            targetStereoGainDb[idx] = targetStereo;
+            diagnosticRequestedStereoGainDb[idx].store(targetStereo, std::memory_order_relaxed);
         }
 
         // Solve the 2x2 least-squares system:
@@ -601,7 +601,7 @@ private:
                 for (int filterBand = 0; filterBand < numBands; ++filterBand)
                     combinedResponseDb += leftMatchFilters[static_cast<size_t>(filterBand)].getMagnitudeDb(omega);
 
-                diagnosticAppliedMidResponseDb[probeIndex].store(
+                diagnosticAppliedStereoResponseDb[probeIndex].store(
                     combinedResponseDb, std::memory_order_relaxed);
             }
         }
@@ -665,8 +665,8 @@ private:
 
     std::array<float, numBands> targetStereoGainDb{};
     std::array<float, numBands> smoothedStereoGainDb{};
-    std::array<std::atomic<float>, numBands> diagnosticRequestedMidGainDb{};
-    std::array<std::atomic<float>, numBands> diagnosticAppliedMidResponseDb{};
+    std::array<std::atomic<float>, numBands> diagnosticRequestedStereoGainDb{};
+    std::array<std::atomic<float>, numBands> diagnosticAppliedStereoResponseDb{};
     std::array<std::atomic<float>, numDiagnosticBands> diagnosticMidInputDb{};
     std::array<std::atomic<float>, numDiagnosticBands> diagnosticMidOutputDb{};
     std::array<std::atomic<float>, numDiagnosticBands> diagnosticSideInputDb{};
