@@ -29,7 +29,7 @@ public:
     struct TrackResult
     {
         juce::String fileName;
-        std::array<float, numBands> midDb{};
+        std::array<float, numBands> stereoDb{};
         std::array<float, numBands> widthDb{}; // Side-to-Mid energy ratio in dB.
         int analyzedFrames = 0;
         bool isValid = false;
@@ -38,8 +38,8 @@ public:
 
     struct ProfileResult
     {
-        std::array<float, numBands> midDb{};
-        std::array<float, numBands> sideDb{};
+        std::array<float, numBands> stereoDb{};
+        std::array<float, numBands> widthDb{};
         std::vector<TrackResult> tracks;
         std::vector<juce::String> errors;
         bool isValid = false;
@@ -102,17 +102,15 @@ public:
 
             for (const auto& track : validTracks)
             {
-                midValues.push_back(track.midDb[static_cast<size_t>(band)]);
+                midValues.push_back(track.stereoDb[static_cast<size_t>(band)]);
                 widthValues.push_back(track.widthDb[static_cast<size_t>(band)]);
             }
 
             const float medianMid = median(std::move(midValues));
             const float medianWidth = median(std::move(widthValues));
 
-            result.midDb[static_cast<size_t>(band)] = medianMid;
-            // ProfileManager/MatchProcessor use Side values on the same
-            // normalized Mid reference, so reconstruct Side from Mid + width.
-            result.sideDb[static_cast<size_t>(band)] = medianMid + medianWidth;
+            result.stereoDb[static_cast<size_t>(band)] = medianMid;
+            result.widthDb[static_cast<size_t>(band)] = medianWidth;
         }
 
         result.isValid = true;
@@ -315,7 +313,7 @@ private:
         }
 
         double midDbSum = 0.0;
-        std::array<float, numBands> rawMidDb{};
+        std::array<float, numBands> rawStereoDb{};
         std::array<float, numBands> rawWidthDb{};
 
         for (int band = 0; band < numBands; ++band)
@@ -325,18 +323,19 @@ private:
                 accumulator.midPower[index] / static_cast<double>(accumulator.frames));
             const double sidePower = juce::jmax(1.0e-12,
                 accumulator.sidePower[index] / static_cast<double>(accumulator.frames));
+            const double stereoPower = juce::jmax(1.0e-12, midPower + sidePower);
 
-            rawMidDb[index] = static_cast<float>(10.0 * std::log10(midPower));
+            rawStereoDb[index] = static_cast<float>(10.0 * std::log10(stereoPower));
             rawWidthDb[index] = juce::jlimit(-60.0f, 18.0f,
                 static_cast<float>(10.0 * std::log10(sidePower / midPower)));
-            midDbSum += rawMidDb[index];
+            midDbSum += rawStereoDb[index];
         }
 
         const float midMeanDb = static_cast<float>(midDbSum / static_cast<double>(numBands));
         for (int band = 0; band < numBands; ++band)
         {
             const auto index = static_cast<size_t>(band);
-            result.midDb[index] = rawMidDb[index] - midMeanDb;
+            result.stereoDb[index] = rawStereoDb[index] - midMeanDb;
             result.widthDb[index] = rawWidthDb[index];
         }
 
