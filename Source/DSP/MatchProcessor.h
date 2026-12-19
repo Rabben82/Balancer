@@ -305,7 +305,11 @@ public:
 
         diagnosticMatchAmountPct.store(matchAmountPct, std::memory_order_relaxed);
         const float matchScale = juce::jlimit(0.0f, 1.0f, matchAmountPct * 0.01f);
-        const float stereoScale = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
+        // Use a square-root response so useful stereo matching is audible
+        // earlier in the control range, while 100% remains unchanged.
+        // 25% -> 50%, 50% -> 70.7%, 75% -> 86.6%, 100% -> 100%.
+        const float stereoInput = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
+        const float stereoScale = std::sqrt(stereoInput);
 
         // Least-squares fit of the complete learned width-difference curve
         // to the actual low/high shelf response curves.
