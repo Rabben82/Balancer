@@ -312,6 +312,7 @@ public:
         smoothedSideLowGainDb = smoothedSideHighGainDb = 0.0f;
         targetSideLowGainDb = targetSideHighGainDb = 0.0f;
         samplesUntilUpdate = 0;
+        trackSolveCountdownSamples = 0;
         diagnosticUpdateCounter = 0;
         currentTiltDb = 0.0f;
         diagnosticMeasuredLowDeltaDb.store(0.0f, std::memory_order_relaxed);
@@ -463,79 +464,228 @@ public:
                 diagnosticRequestedStereoGainDb[idx].store(targetStereo, std::memory_order_relaxed);
         }
 
-        if (learnedProfile.isValid && !isMasterMode)
+        if (learnedProfile.isValid && !isMasterMode && matchScale > 0.0001f)
         {
-            // Learn and reference profiles are mean-normalized spectral shapes.
-            // The EQ response must be normalized in the same way before its
-            // residual can be compared with the profile difference.
-            // Otherwise a non-zero mean EQ response shifts every measured band
-            // and makes the feedback loop lock to the wrong target.
-            double desiredResponseSum = 0.0;
-            for (float response : desiredTrackResponseDb)
-                desiredResponseSum += response;
-            const float desiredResponseMean =
-                static_cast<float>(desiredResponseSum / numBands);
-
-            constexpr float responseLockToleranceDb = 0.25f;
-            constexpr float responseCorrectionStep = 0.20f;
-            constexpr float trackCorrectionLimitDb = 15.0f;
-
-            std::array<float, numBands> currentCombinedResponseDb{};
-            double currentResponseSum = 0.0;
-
-            // Sum the complete cascade response at every analysis-band center.
-            for (int band = 0; band < numBands; ++band)
+            // Jointly optimize all Track EQ filters. Each filter contributes to
+            // every analysis-band center, so solve the complete response rather
+            // than adjusting each filter from only its own center frequency.
+            if (trackSolveCountdownSamples <= 0)
             {
-                const auto index = static_cast<size_t>(band);
-                const double safeFrequency = juce::jlimit(
-                    10.0, sampleRate * 0.45, static_cast<double>(centerFreqs[index]));
-                const float omega = static_cast<float>(
-                    2.0 * juce::MathConstants<double>::pi * safeFrequency / sampleRate);
+                trackSolveCountdownSamples = 2048; // Re-solve about every 43 ms at 48 kHz.
 
-                float response = 0.0f;
+                constexpr double finiteDifferenceDb = 0.25;
+                constexpr double regularization = 0.08;
+                constexpr float maxGainStepDb = 0.75f;
+                constexpr float trackCorrectionLimitDb = 15.0f;
+                constexpr float responseLockToleranceDb = 0.25f;
+
+                std::array<double, numBands> currentResponse{};
+                std::array<double, numBands> desiredResponse{};
+                std::array<double, numBands> residual{};
+                std::array<double, numBands> responseMeanDerivative{};
+                std::array<std::array<double, numBands>, numBands> jacobian{};
+                std::array<std::array<double, numBands>, numBands> normalMatrix{};
+                std::array<double, numBands> normalVector{};
+                std::array<double, numBands> gainDelta{};
+
+                // The profile shapes are mean-normalized across all bands.
+                // Apply the same normalization to the requested and actual
+                // complete EQ response before comparing them.
+                double currentSum = 0.0;
+                double desiredSum = 0.0;
+                for (int band = 0; band < numBands; ++band)
+                {
+                    const auto i = static_cast<size_t>(band);
+                    double response = 0.0;
+                    for (int filterBand = 0; filterBand < numBands; ++filterBand)
+                        response += leftMatchFilters[static_cast<size_t>(filterBand)].getMagnitudeDb(
+                            static_cast<float>(2.0 * juce::MathConstants<double>::pi *
+                                juce::jlimit(10.0, sampleRate * 0.45,
+                                    static_cast<double>(centerFreqs[i])) / sampleRate));
+
+                    currentResponse[i] = response;
+                    desiredResponse[i] = desiredTrackResponseDb[i];
+                    currentSum += response;
+                    desiredSum += desiredResponse[i];
+                }
+
+                const double currentMean = currentSum / numBands;
+                const double desiredMean = desiredSum / numBands;
+                for (int band = 0; band < numBands; ++band)
+                {
+                    const auto i = static_cast<size_t>(band);
+                    const double currentShape = currentResponse[i] - currentMean;
+                    const double desiredShape = desiredResponse[i] - desiredMean;
+                    const double difference = desiredShape - currentShape;
+
+                    // A band already inside the lock window remains a constraint
+                    // in the joint solve, preventing neighboring filters from
+                    // casually pushing it away from its target.
+                    residual[i] = std::abs(difference) <= responseLockToleranceDb
+                        ? 0.0 : difference;
+                }
+
+                // Build the Jacobian: how much each filter changes every band.
+                // Silent source bands are not allowed to become independent
+                // boost filters, but their existing neighboring-filter overlap
+                // is still reflected in the normalized response.
                 for (int filterBand = 0; filterBand < numBands; ++filterBand)
-                    response += leftMatchFilters[static_cast<size_t>(filterBand)].getMagnitudeDb(omega);
+                {
+                    const auto j = static_cast<size_t>(filterBand);
+                    if (!trackBandHasSignal[j])
+                        continue;
 
-                currentCombinedResponseDb[index] = response;
-                currentResponseSum += response;
+                    Biquad perturbedFilter = leftMatchFilters[j];
+                    perturbedFilter.setPeak(
+                        bandCosOmega[j], bandSinOmega[j], 3.6f,
+                        smoothedStereoGainDb[j] + static_cast<float>(finiteDifferenceDb));
+
+                    double derivativeSum = 0.0;
+                    for (int band = 0; band < numBands; ++band)
+                    {
+                        const auto i = static_cast<size_t>(band);
+                        const double safeFrequency = juce::jlimit(
+                            10.0, sampleRate * 0.45, static_cast<double>(centerFreqs[i]));
+                        const float omega = static_cast<float>(
+                            2.0 * juce::MathConstants<double>::pi * safeFrequency / sampleRate);
+                        const double originalMagnitude = leftMatchFilters[j].getMagnitudeDb(omega);
+                        const double changedMagnitude = perturbedFilter.getMagnitudeDb(omega);
+                        const double derivative = (changedMagnitude - originalMagnitude) / finiteDifferenceDb;
+                        jacobian[i][j] = derivative;
+                        derivativeSum += derivative;
+                    }
+
+                    // Normalize the derivative exactly like the complete
+                    // response, because the displayed/profile shapes are
+                    // mean-normalized rather than absolute EQ curves.
+                    const double derivativeMean = derivativeSum / numBands;
+                    for (int band = 0; band < numBands; ++band)
+                        jacobian[static_cast<size_t>(band)][j] -= derivativeMean;
+                }
+
+                // Form damped normal equations: (J'J + lambda I) * delta = J' * residual.
+                // All active source bands participate, including already-locked
+                // bands whose residual is zero, so the solver protects them.
+                for (int row = 0; row < numBands; ++row)
+                {
+                    const auto i = static_cast<size_t>(row);
+                    for (int column = 0; column < numBands; ++column)
+                    {
+                        const auto j = static_cast<size_t>(column);
+                        if (!trackBandHasSignal[j])
+                            continue;
+
+                        normalVector[j] += jacobian[i][j] * residual[i];
+                        for (int other = 0; other < numBands; ++other)
+                        {
+                            const auto k = static_cast<size_t>(other);
+                            if (trackBandHasSignal[k])
+                                normalMatrix[j][k] += jacobian[i][j] * jacobian[i][k];
+                        }
+                    }
+                }
+
+                for (int band = 0; band < numBands; ++band)
+                {
+                    const auto i = static_cast<size_t>(band);
+                    if (trackBandHasSignal[i])
+                        normalMatrix[i][i] += regularization;
+                    else
+                        normalMatrix[i][i] = 1.0;
+                }
+
+                // Gaussian elimination with partial pivoting. The small fixed
+                // 32x32 system uses stack storage only; no audio-thread allocation.
+                bool solveSucceeded = true;
+                for (int pivot = 0; pivot < numBands; ++pivot)
+                {
+                    int bestRow = pivot;
+                    double bestMagnitude = std::abs(normalMatrix[static_cast<size_t>(pivot)][static_cast<size_t>(pivot)]);
+                    for (int row = pivot + 1; row < numBands; ++row)
+                    {
+                        const double candidate = std::abs(
+                            normalMatrix[static_cast<size_t>(row)][static_cast<size_t>(pivot)]);
+                        if (candidate > bestMagnitude)
+                        {
+                            bestMagnitude = candidate;
+                            bestRow = row;
+                        }
+                    }
+
+                    if (bestMagnitude < 1.0e-12)
+                    {
+                        solveSucceeded = false;
+                        break;
+                    }
+
+                    if (bestRow != pivot)
+                    {
+                        std::swap(normalMatrix[static_cast<size_t>(bestRow)],
+                                  normalMatrix[static_cast<size_t>(pivot)]);
+                        std::swap(normalVector[static_cast<size_t>(bestRow)],
+                                  normalVector[static_cast<size_t>(pivot)]);
+                    }
+
+                    const double diagonal =
+                        normalMatrix[static_cast<size_t>(pivot)][static_cast<size_t>(pivot)];
+                    for (int column = pivot; column < numBands; ++column)
+                        normalMatrix[static_cast<size_t>(pivot)][static_cast<size_t>(column)] /= diagonal;
+                    normalVector[static_cast<size_t>(pivot)] /= diagonal;
+
+                    for (int row = 0; row < numBands; ++row)
+                    {
+                        if (row == pivot)
+                            continue;
+                        const double factor =
+                            normalMatrix[static_cast<size_t>(row)][static_cast<size_t>(pivot)];
+                        if (std::abs(factor) < 1.0e-15)
+                            continue;
+                        for (int column = pivot; column < numBands; ++column)
+                            normalMatrix[static_cast<size_t>(row)][static_cast<size_t>(column)] -=
+                                factor * normalMatrix[static_cast<size_t>(pivot)][static_cast<size_t>(column)];
+                        normalVector[static_cast<size_t>(row)] -=
+                            factor * normalVector[static_cast<size_t>(pivot)];
+                    }
+                }
+
+                if (solveSucceeded)
+                    gainDelta = normalVector;
+
+                for (int band = 0; band < numBands; ++band)
+                {
+                    const auto i = static_cast<size_t>(band);
+                    if (!trackBandHasSignal[i])
+                    {
+                        targetStereoGainDb[i] = 0.0f;
+                    }
+                    else
+                    {
+                        const float step = solveSucceeded
+                            ? juce::jlimit(-maxGainStepDb, maxGainStepDb,
+                                static_cast<float>(gainDelta[i]))
+                            : 0.0f;
+                        targetStereoGainDb[i] = juce::jlimit(
+                            -trackCorrectionLimitDb, trackCorrectionLimitDb,
+                            smoothedStereoGainDb[i] + step);
+                    }
+
+                    diagnosticRequestedStereoGainDb[i].store(
+                        targetStereoGainDb[i], std::memory_order_relaxed);
+                }
             }
-
-            const float currentResponseMean =
-                static_cast<float>(currentResponseSum / numBands);
-
+            else
+            {
+                trackSolveCountdownSamples -= numSamples;
+            }
+        }
+        else if (!isMasterMode)
+        {
+            // With Match at zero, smoothly return all Track filters to unity.
             for (int band = 0; band < numBands; ++band)
             {
-                const auto index = static_cast<size_t>(band);
-                if (!trackBandHasSignal[index])
-                {
-                    // Do not create a tone in a band with effectively no source energy.
-                    targetStereoGainDb[index] = 0.0f;
-                    diagnosticRequestedStereoGainDb[index].store(0.0f, std::memory_order_relaxed);
-                    continue;
-                }
-
-                const float desiredShapeChange =
-                    desiredTrackResponseDb[index] - desiredResponseMean;
-                const float appliedShapeChange =
-                    currentCombinedResponseDb[index] - currentResponseMean;
-                const float remainingDb = desiredShapeChange - appliedShapeChange;
-
-                // The lock is evaluated against the normalized, complete EQ
-                // response. A smaller correction step reduces interaction between
-                // neighboring overlapping filters and avoids chasing past target.
-                if (std::abs(remainingDb) <= responseLockToleranceDb)
-                {
-                    targetStereoGainDb[index] = smoothedStereoGainDb[index];
-                }
-                else
-                {
-                    targetStereoGainDb[index] = juce::jlimit(
-                        -trackCorrectionLimitDb, trackCorrectionLimitDb,
-                        smoothedStereoGainDb[index] + remainingDb * responseCorrectionStep);
-                }
-
-                diagnosticRequestedStereoGainDb[index].store(
-                    targetStereoGainDb[index], std::memory_order_relaxed);
+                const auto i = static_cast<size_t>(band);
+                targetStereoGainDb[i] = 0.0f;
+                diagnosticRequestedStereoGainDb[i].store(0.0f, std::memory_order_relaxed);
             }
         }
 
@@ -942,6 +1092,7 @@ private:
 
     double sampleRate = 44100.0;
     int samplesUntilUpdate = 0;
+    int trackSolveCountdownSamples = 0;
     int diagnosticUpdateCounter = 0;
     float coeffSmoothingAlpha = 0.18f;
     float currentTiltDb = 0.0f;
