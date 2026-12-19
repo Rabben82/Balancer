@@ -364,6 +364,14 @@ public:
         const float stereoInput = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
         const float stereoScale = std::sqrt(stereoInput);
 
+        // Track Match uses a response-aware correction loop. The desired curve
+        // is calculated from the learned/reference difference, then each filter
+        // is adjusted only by the response that is still missing at its band.
+        // This prevents overlapping filters from repeatedly pushing a band
+        // beyond its target.
+        std::array<float, numBands> desiredTrackResponseDb{};
+        std::array<bool, numBands> trackBandHasSignal{};
+
         // Least-squares fit of the complete learned width-difference curve
         // to the actual low/high shelf response curves.
         double sumLowLow = 0.0;
@@ -394,20 +402,32 @@ public:
 
                     // Adaptive matching: ignore small differences that are unlikely
                     // to be musically meaningful, then fade correction in smoothly.
-                    // This is applied independently per band, so already-matched
-                    // regions are not pushed further while other regions keep moving.
                     const float meaningfulDifference = applyMatchTolerance(tonalDifference);
-                    // Track is intentionally more aggressive in this test build
-                    // so the effect of instrument-profile matching is easier to judge.
-                    // Master retains its established response and correction ceiling.
-                    constexpr float masterCorrectionLimitDb = 6.75f;
-                    constexpr float trackCorrectionLimitDb = 15.0f;
-                    const float correctionLimitDb = isMasterMode
-                        ? masterCorrectionLimitDb
-                        : trackCorrectionLimitDb;
-                    const float correctionScale = isMasterMode ? 0.75f : 1.25f;
-                    targetStereo = juce::jlimit(-correctionLimitDb, correctionLimitDb,
-                        meaningfulDifference * correctionScale) * matchScale;
+
+                    if (isMasterMode)
+                    {
+                        // Keep the established Master response unchanged.
+                        constexpr float masterCorrectionLimitDb = 6.75f;
+                        targetStereo = juce::jlimit(-masterCorrectionLimitDb, masterCorrectionLimitDb,
+                            meaningfulDifference * 0.75f) * matchScale;
+                    }
+                    else
+                    {
+                        // Profiles are mean-normalized. A band more than 60 dB
+                        // below the profile mean has no useful source energy;
+                        // do not create bass/treble there to chase the reference.
+                        constexpr float minimumSourceShapeDb = -60.0f;
+                        const bool hasSourceSignal = sourceStereoDb > minimumSourceShapeDb;
+                        trackBandHasSignal[idx] = hasSourceSignal;
+
+                        if (hasSourceSignal)
+                        {
+                            constexpr float trackCorrectionLimitDb = 15.0f;
+                            desiredTrackResponseDb[idx] = juce::jlimit(
+                                -trackCorrectionLimitDb, trackCorrectionLimitDb,
+                                meaningfulDifference) * matchScale;
+                        }
+                    }
                 }
 
                 // Compare the frequency-dependent Side/Mid ratio, not the
@@ -438,8 +458,61 @@ public:
                 }
             }
 
-            targetStereoGainDb[idx] = targetStereo;
-            diagnosticRequestedStereoGainDb[idx].store(targetStereo, std::memory_order_relaxed);
+            targetStereoGainDb[idx] = isMasterMode ? targetStereo : 0.0f;
+            if (isMasterMode)
+                diagnosticRequestedStereoGainDb[idx].store(targetStereo, std::memory_order_relaxed);
+        }
+
+        if (learnedProfile.isValid && !isMasterMode)
+        {
+            // Iteratively fit the complete EQ response to the desired response.
+            // At each band center, all 32 filters contribute. The residual is
+            // therefore measured after summing their actual current responses,
+            // not inferred from the original profile difference alone.
+            constexpr float responseLockToleranceDb = 0.25f;
+            constexpr float responseCorrectionStep = 0.35f;
+            constexpr float trackCorrectionLimitDb = 15.0f;
+
+            for (int band = 0; band < numBands; ++band)
+            {
+                const auto index = static_cast<size_t>(band);
+                if (!trackBandHasSignal[index])
+                {
+                    // No meaningful source energy: this band's own filter stays flat.
+                    targetStereoGainDb[index] = 0.0f;
+                    diagnosticRequestedStereoGainDb[index].store(0.0f, std::memory_order_relaxed);
+                    continue;
+                }
+
+                const double safeFrequency = juce::jlimit(
+                    10.0, sampleRate * 0.45, static_cast<double>(centerFreqs[index]));
+                const float omega = static_cast<float>(
+                    2.0 * juce::MathConstants<double>::pi * safeFrequency / sampleRate);
+
+                float currentCombinedResponseDb = 0.0f;
+                for (int filterBand = 0; filterBand < numBands; ++filterBand)
+                    currentCombinedResponseDb +=
+                        leftMatchFilters[static_cast<size_t>(filterBand)].getMagnitudeDb(omega);
+
+                const float remainingDb =
+                    desiredTrackResponseDb[index] - currentCombinedResponseDb;
+
+                // Once the combined response is inside the lock tolerance,
+                // increasing Match cannot add more correction to this band.
+                if (std::abs(remainingDb) <= responseLockToleranceDb)
+                {
+                    targetStereoGainDb[index] = smoothedStereoGainDb[index];
+                }
+                else
+                {
+                    targetStereoGainDb[index] = juce::jlimit(
+                        -trackCorrectionLimitDb, trackCorrectionLimitDb,
+                        smoothedStereoGainDb[index] + remainingDb * responseCorrectionStep);
+                }
+
+                diagnosticRequestedStereoGainDb[index].store(
+                    targetStereoGainDb[index], std::memory_order_relaxed);
+            }
         }
 
         // Solve the 2x2 least-squares system:
