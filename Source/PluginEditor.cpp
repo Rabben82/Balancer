@@ -390,6 +390,7 @@ void BalancerAudioProcessorEditor::timerCallback()
 	}
 
 	// Visa de korrigeringar som Learn faktiskt beräknar för Stereo Match.
+	const float effectiveMatchAmount = engine.getMatchAmountPct();
 	const bool hasStereoLearn = engine.hasLearnedStereoProfile();
 	const float lowCorrection = engine.getStereoLowCorrectionDb();
 	const float highCorrection = engine.getStereoHighCorrectionDb();
@@ -456,6 +457,7 @@ void BalancerAudioProcessorEditor::timerCallback()
 		+ " / BAND " + (hasMeasuredLowBand ? signedDb(measuredLowDelta) : juce::String("--"))
 		+ " | HIGH " + signedDb(highCorrection)
 		+ " / BAND " + (hasMeasuredHighBand ? signedDb(measuredHighDelta) : juce::String("--"))
+		+ "\nMATCH INPUT " + juce::String(effectiveMatchAmount, 1) + "%"
 		+ "\nREQ/APPLIED (dB):\n" + eqDiagnosticLines
 		+ "\n" + signalDiagnosticLines,
 		juce::dontSendNotification);
