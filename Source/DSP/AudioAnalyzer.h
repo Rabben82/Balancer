@@ -10,16 +10,16 @@ class AudioAnalyzer
 public:
 	enum class LearnResult : int { Idle = 0, Listening = 1, Succeeded = 2, FailedNoSignal = 3 };
 
-	static constexpr int fftOrder = 12;                  // 2^12 = 4096 samples
-	static constexpr int fftSize = 1 << fftOrder;       // 4096
-	static constexpr int hopSize = fftSize / 2;         // 2048 (50% överlappning)
-	static constexpr int numBins = fftSize / 2;         // 2048
+	static constexpr int fftOrder = 15;                  // 2^15 = 32768 samples
+	static constexpr int fftSize = 1 << fftOrder;       // 32768
+	static constexpr int hopSize = fftSize / 2;         // 16384 (50% överlappning)
+	static constexpr int numBins = fftSize / 2;         // 16384
 	static constexpr int numBands = 32;                  // 32 logaritmiska 1/3-oktavsband (20 Hz - 20 kHz)
 
 	struct SpectralProfile
 	{
-		std::array<float, numBands> midDb{};
-		std::array<float, numBands> sideDb{};
+		std::array<float, numBands> stereoDb{};
+		std::array<float, numBands> widthDb{};
 		bool isValid = false;
 	};
 
@@ -197,8 +197,8 @@ public:
 			for (int b = 0; b < numBands; ++b)
 			{
 				const auto index = static_cast<size_t>(b);
-				snapshot.midDb[index] = persistedMidDb[index].load(std::memory_order_relaxed);
-				snapshot.sideDb[index] = persistedSideDb[index].load(std::memory_order_relaxed);
+				snapshot.stereoDb[index] = persistedStereoDb[index].load(std::memory_order_relaxed);
+				snapshot.widthDb[index] = persistedWidthDb[index].load(std::memory_order_relaxed);
 			}
 
 			const auto versionAfter = persistedVersion.load(std::memory_order_acquire);
@@ -222,8 +222,8 @@ public:
 		for (int b = 0; b < numBands; ++b)
 		{
 			const auto index = static_cast<size_t>(b);
-			persistedMidDb[index].store(profile.midDb[index], std::memory_order_relaxed);
-			persistedSideDb[index].store(profile.sideDb[index], std::memory_order_relaxed);
+			persistedStereoDb[index].store(profile.stereoDb[index], std::memory_order_relaxed);
+			persistedWidthDb[index].store(profile.widthDb[index], std::memory_order_relaxed);
 		}
 		persistedVersion.fetch_add(1u, std::memory_order_release);
 		profileReady.store(true, std::memory_order_release);
@@ -348,25 +348,24 @@ private:
 			const double scaleSq = fftScale * fftScale;
 
 			// Första passet: konvertera medeleffekt till dBFS
-			double midSumDb = 0.0;
+			double stereoSumDb = 0.0;
 			for (int b = 0; b < numBands; ++b)
 			{
 				const double avgMid = juce::jmax(1.0e-12, accumMidPower[static_cast<size_t>(b)] * invFrames * scaleSq);
 				const double avgSide = juce::jmax(1.0e-12, accumSidePower[static_cast<size_t>(b)] * invFrames * scaleSq);
+				const double avgStereo = juce::jmax(1.0e-12, avgMid + avgSide);
 
-				result.midDb[static_cast<size_t>(b)] = static_cast<float>(10.0 * std::log10(avgMid));
-				result.sideDb[static_cast<size_t>(b)] = static_cast<float>(10.0 * std::log10(avgSide));
-				midSumDb += result.midDb[static_cast<size_t>(b)];
+				result.stereoDb[static_cast<size_t>(b)] = static_cast<float>(10.0 * std::log10(avgStereo));
+				result.widthDb[static_cast<size_t>(b)] = juce::jlimit(-60.0f, 18.0f,
+					static_cast<float>(10.0 * std::log10(avgSide / avgMid)));
+				stereoSumDb += result.stereoDb[static_cast<size_t>(b)];
 			}
 
 			// Andra passet: normalisera kurvan runt 0 dB medelenergi så Match EQ fokuserar på
 			// frekvensbalans (spectral tilt/shape) snarare än rå inspelningsvolym
-			const float midMeanDb = static_cast<float>(midSumDb / static_cast<double>(numBands));
+			const float stereoMeanDb = static_cast<float>(stereoSumDb / static_cast<double>(numBands));
 			for (int b = 0; b < numBands; ++b)
-			{
-				result.midDb[static_cast<size_t>(b)] -= midMeanDb;
-				result.sideDb[static_cast<size_t>(b)] -= midMeanDb;
-			}
+				result.stereoDb[static_cast<size_t>(b)] -= stereoMeanDb;
 
 			result.isValid = true;
 		}
@@ -384,8 +383,8 @@ private:
 			for (int b = 0; b < numBands; ++b)
 			{
 				const auto index = static_cast<size_t>(b);
-				persistedMidDb[index].store(result.midDb[index], std::memory_order_relaxed);
-				persistedSideDb[index].store(result.sideDb[index], std::memory_order_relaxed);
+				persistedStereoDb[index].store(result.stereoDb[index], std::memory_order_relaxed);
+				persistedWidthDb[index].store(result.widthDb[index], std::memory_order_relaxed);
 			}
 			persistedVersion.fetch_add(1u, std::memory_order_release);
 			profileReady.store(true, std::memory_order_release);
@@ -429,8 +428,8 @@ private:
 	std::atomic<bool>  startRequested{ false };
 	std::atomic<float> progress{ 0.0f };
 	std::atomic<bool>  profileReady{ false };
-	std::array<std::atomic<float>, numBands> persistedMidDb{};
-	std::array<std::atomic<float>, numBands> persistedSideDb{};
+	std::array<std::atomic<float>, numBands> persistedStereoDb{};
+	std::array<std::atomic<float>, numBands> persistedWidthDb{};
 	std::atomic<unsigned int> persistedVersion{ 0u };
 	std::atomic<int>   learnResult{ static_cast<int>(LearnResult::Idle) };
 };

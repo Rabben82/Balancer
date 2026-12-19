@@ -107,7 +107,8 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	{
 		profileCreatorComponent.setVisible(false);
 	};
-	profileCreatorComponent.onSave = [this](const ProfileAnalyzer::ProfileResult& result,
+	profileCreatorComponent.onSave = [this](bool isMasterProfile,
+		const ProfileAnalyzer::ProfileResult& result,
 		const juce::String& name, const juce::String& description)
 	{
 		auto& engine = audioProcessor.getEngine();
@@ -127,17 +128,17 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 			}
 		}
 
-		if (!engine.addUserProfile(name, description, result.midDb, result.sideDb,
+		if (!engine.addUserProfile(isMasterProfile, name, description, result.stereoDb, result.widthDb,
 			acceptedTrackNames, skippedTrackDetails, analyzedFrames,
 			static_cast<int>(result.tracks.size())))
 			return false;
 
-		isMasterMode = true;
-		audioProcessor.setMasterMode(true);
-		trackModeButton.setToggleState(false, juce::dontSendNotification);
-		masterModeButton.setToggleState(true, juce::dontSendNotification);
+		isMasterMode = isMasterProfile;
+		audioProcessor.setMasterMode(isMasterProfile);
+		trackModeButton.setToggleState(!isMasterProfile, juce::dontSendNotification);
+		masterModeButton.setToggleState(isMasterProfile, juce::dontSendNotification);
 		updateProfileList();
-		const int newProfileIndex = engine.getProfileCount(true) - 1;
+		const int newProfileIndex = engine.getProfileCount(isMasterProfile) - 1;
 		profileComboBox.setSelectedItemIndex(newProfileIndex, juce::dontSendNotification);
 		audioProcessor.setProfileIndex(newProfileIndex);
 		return true;
@@ -185,7 +186,7 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 
 	stereoDiagnosticLabel.setJustificationType(juce::Justification::centred);
 	stereoDiagnosticLabel.setColour(juce::Label::textColourId, BalancerTheme::textMuted);
-	stereoDiagnosticLabel.setFont(juce::FontOptions(6.8f, juce::Font::bold));
+	stereoDiagnosticLabel.setFont(juce::FontOptions(5.8f, juce::Font::bold));
 	addAndMakeVisible(stereoDiagnosticLabel);
 	stereoDiagnosticLabel.setText("LEARN: WAITING  |  LOW: -- dB  |  HIGH: -- dB",
 		juce::dontSendNotification);
@@ -275,6 +276,7 @@ void BalancerAudioProcessorEditor::handleLearnClicked()
 
 void BalancerAudioProcessorEditor::handleProfileCreatorClicked()
 {
+	profileCreatorComponent.setMasterMode(isMasterMode);
 	profileCreatorComponent.setBounds(getLocalBounds());
 	profileCreatorComponent.setVisible(true);
 	profileCreatorComponent.toFront(true);
@@ -390,6 +392,8 @@ void BalancerAudioProcessorEditor::timerCallback()
 	}
 
 	// Visa de korrigeringar som Learn faktiskt beräknar för Stereo Match.
+	const float effectiveMatchAmount = engine.getMatchAmountPct();
+	const float matchEqLrResponseDifferenceDb = engine.getMatchEqLrResponseDifferenceDb();
 	const bool hasStereoLearn = engine.hasLearnedStereoProfile();
 	const float lowCorrection = engine.getStereoLowCorrectionDb();
 	const float highCorrection = engine.getStereoHighCorrectionDb();
@@ -398,13 +402,22 @@ void BalancerAudioProcessorEditor::timerCallback()
 		const auto prefix = value > 0.05f ? "+" : "";
 		return prefix + juce::String(value, 1) + " dB";
 	};
-	const float measuredLowDelta = engine.getMeasuredLowBandDeltaDb();
-	const float measuredHighDelta = engine.getMeasuredHighBandDeltaDb();
-	const bool hasMeasuredLowBand = engine.hasMeasuredLowBandSignal();
-	const bool hasMeasuredHighBand = engine.hasMeasuredHighBandSignal();
+	const auto compactDb = [](float value)
+	{
+		const auto prefix = value > 0.05f ? "+" : "";
+		return prefix + juce::String(value, 1);
+	};
+	std::array<float, AudioAnalyzer::numBands> sourceEqDb{};
+	std::array<float, AudioAnalyzer::numBands> referenceEqDb{};
+	std::array<float, AudioAnalyzer::numBands> differenceEqDb{};
 	std::array<float, AudioAnalyzer::numBands> requestedEqDb{};
 	std::array<float, AudioAnalyzer::numBands> appliedEqDb{};
-	engine.copyMatchEqDiagnostics(requestedEqDb, appliedEqDb);
+	engine.copyMatchEqDiagnostics(sourceEqDb, referenceEqDb, differenceEqDb,
+	                              requestedEqDb, appliedEqDb);
+	std::array<float, AudioAnalyzer::numBands> actualInputShapeDb{};
+	std::array<float, AudioAnalyzer::numBands> actualOutputShapeDb{};
+	engine.copyActualSpectrumDiagnostics(actualInputShapeDb, actualOutputShapeDb);
+	const bool hasActualSpectrum = engine.hasActualSpectrumDiagnostics();
 
 	std::array<float, MatchProcessor::numDiagnosticBands> midInputDb{};
 	std::array<float, MatchProcessor::numDiagnosticBands> midOutputDb{};
@@ -412,51 +425,64 @@ void BalancerAudioProcessorEditor::timerCallback()
 	std::array<float, MatchProcessor::numDiagnosticBands> sideOutputDb{};
 	engine.copyMidSideSignalDiagnostics(midInputDb, midOutputDb, sideInputDb, sideOutputDb);
 
-	// Visa samtliga 32 EQ-band i åtta kompakta rader (fyra band per rad).
-	// Varje värde visas som REQ/APPLIED så vi kan jämföra önskad och beräknad respons.
-	juce::String eqDiagnosticLines;
-	for (int row = 0; row < 8; ++row)
+	// IN and OUT are measured normalized spectra; REF is the selected normalized profile.
+	juce::String eqDiagnosticLines = "BAND  IN  OUT  REF  ERR (dB)";
+	for (int row = 0; row < 16; ++row)
 	{
 		juce::String line;
-		for (int column = 0; column < 4; ++column)
+		for (int column = 0; column < 2; ++column)
 		{
-			const int band = row * 4 + column;
+			const int band = row * 2 + column;
+			const auto index = static_cast<size_t>(band);
 			const float frequencyKhz = AudioAnalyzer::getBandCenterFrequency(band) / 1000.0f;
 			const juce::String frequencyLabel = frequencyKhz >= 1.0f
 				? juce::String(frequencyKhz, 1) + "k"
 				: juce::String(juce::roundToInt(frequencyKhz * 1000.0f)) + "Hz";
-			const juce::String entry = frequencyLabel + " "
-				+ signedDb(requestedEqDb[static_cast<size_t>(band)]) + "/"
-				+ signedDb(appliedEqDb[static_cast<size_t>(band)]);
-			line += (line.isEmpty() ? "" : " | ") + entry;
+			const auto measuredValue = [&compactDb, hasActualSpectrum](float value)
+			{
+				return hasActualSpectrum ? compactDb(value) : juce::String("--");
+			};
+			const auto referenceValue = [&compactDb, hasStereoLearn](float value)
+			{
+				return hasStereoLearn ? compactDb(value) : juce::String("--");
+			};
+			const float measuredErrorDb = actualOutputShapeDb[index] - referenceEqDb[index];
+			const juce::String entry = frequencyLabel
+				+ " I" + measuredValue(actualInputShapeDb[index])
+				+ " O" + measuredValue(actualOutputShapeDb[index])
+				+ " R" + referenceValue(referenceEqDb[index])
+				+ " E" + (hasActualSpectrum && hasStereoLearn
+					? compactDb(measuredErrorDb) : juce::String("--"));
+			line += (line.isEmpty() ? "" : "  |  ") + entry;
 		}
-		eqDiagnosticLines += (eqDiagnosticLines.isEmpty() ? "" : "\n") + line;
+		eqDiagnosticLines += "\n" + line;
 	}
 
 	// Real input/output deltas. Positive WIDTH means Side increased relative to Mid.
 	const std::array<juce::String, MatchProcessor::numDiagnosticBands> bandNames{
 		"LOW", "MID", "HIGH"
 	};
-	juce::String signalDiagnosticLines = "SIGNAL DELTA dB (WIDTH = SIDE delta - MID delta)";
+	juce::String signalDiagnosticLines = "M/S DELTA:";
 	for (int band = 0; band < MatchProcessor::numDiagnosticBands; ++band)
 	{
 		const auto index = static_cast<size_t>(band);
 		const float midDelta = midOutputDb[index] - midInputDb[index];
 		const float sideDelta = sideOutputDb[index] - sideInputDb[index];
 		const bool hasSideSignal = sideInputDb[index] > -110.0f;
-		const juce::String sideText = hasSideSignal ? signedDb(sideDelta) : juce::String("--");
-		const juce::String widthText = hasSideSignal ? signedDb(sideDelta - midDelta) : juce::String("--");
-		signalDiagnosticLines += "\\n" + bandNames[index] + "  MID " + signedDb(midDelta)
-			+ " | SIDE " + sideText + " | WIDTH " + widthText;
+		const juce::String sideText = hasSideSignal ? compactDb(sideDelta) : juce::String("--");
+		const juce::String widthText = hasSideSignal ? compactDb(sideDelta - midDelta) : juce::String("--");
+		signalDiagnosticLines += (band == 0 ? " " : " | ") + bandNames[index]
+			+ " MID " + compactDb(midDelta) + " SIDE " + sideText + " WIDTH " + widthText;
 	}
 
 	stereoDiagnosticLabel.setText(
 		juce::String(hasStereoLearn ? "LEARN: READY" : "LEARN: WAITING")
 		+ " | LOW " + signedDb(lowCorrection)
-		+ " / BAND " + (hasMeasuredLowBand ? signedDb(measuredLowDelta) : juce::String("--"))
 		+ " | HIGH " + signedDb(highCorrection)
-		+ " / BAND " + (hasMeasuredHighBand ? signedDb(measuredHighDelta) : juce::String("--"))
-		+ "\nREQ/APPLIED (dB):\n" + eqDiagnosticLines
+		+ "\nMATCH INPUT " + juce::String(effectiveMatchAmount, 1) + "%"
+		+ " | L/R EQ DIFF " + juce::String(matchEqLrResponseDifferenceDb, 4) + " dB"
+		+ "\nMEASURED SHAPE dB: IN=REAL INPUT OUT=AFTER MATCH EQ REF=PROFILE ERR=OUT-REF"
+		+ "\n" + eqDiagnosticLines
 		+ "\n" + signalDiagnosticLines,
 		juce::dontSendNotification);
 
@@ -642,7 +668,7 @@ void BalancerAudioProcessorEditor::paint(juce::Graphics& g)
 
 		g.setColour(BalancerTheme::textMuted);
 		g.setFont(juce::FontOptions(9.0f, juce::Font::bold));
-		g.drawText("MID / SIDE CORRECTION", 0, stereoMatchValueLabel.getBottom() - 1, getWidth(), 13, juce::Justification::centred);
+		g.drawText("MATCH / STEREO DIAGNOSTICS", 0, stereoMatchValueLabel.getBottom() - 1, getWidth(), 13, juce::Justification::centred);
 	}
 
 	// --- SEKTION 3: TILT & OUTPUT ETIKETTER ---
@@ -853,7 +879,7 @@ void BalancerAudioProcessorEditor::resized()
 	int stereoSize = 66;
 	stereoMatchSlider.setBounds((getWidth() - stereoSize) / 2, matchSlider.getBottom() + 58, stereoSize, stereoSize);
 	stereoMatchValueLabel.setBounds((getWidth() - 60) / 2, stereoMatchSlider.getBottom() - 4, 60, 15);
-	stereoDiagnosticLabel.setBounds(8, stereoMatchSlider.getBottom() + 9, getWidth() - 16, 160);
+	stereoDiagnosticLabel.setBounds(8, stereoMatchSlider.getBottom() + 5, getWidth() - 16, 164);
 
 	// Nedre kontroller: TILT, AUTO GAIN, OUTPUT
 	int sideKnobSize = 72;
