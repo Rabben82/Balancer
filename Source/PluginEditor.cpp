@@ -107,7 +107,8 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	{
 		profileCreatorComponent.setVisible(false);
 	};
-	profileCreatorComponent.onSave = [this](const ProfileAnalyzer::ProfileResult& result,
+	profileCreatorComponent.onSave = [this](bool isMasterProfile,
+		const ProfileAnalyzer::ProfileResult& result,
 		const juce::String& name, const juce::String& description)
 	{
 		auto& engine = audioProcessor.getEngine();
@@ -127,17 +128,17 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 			}
 		}
 
-		if (!engine.addUserProfile(name, description, result.stereoDb, result.widthDb,
+		if (!engine.addUserProfile(isMasterProfile, name, description, result.stereoDb, result.widthDb,
 			acceptedTrackNames, skippedTrackDetails, analyzedFrames,
 			static_cast<int>(result.tracks.size())))
 			return false;
 
-		isMasterMode = true;
-		audioProcessor.setMasterMode(true);
-		trackModeButton.setToggleState(false, juce::dontSendNotification);
-		masterModeButton.setToggleState(true, juce::dontSendNotification);
+		isMasterMode = isMasterProfile;
+		audioProcessor.setMasterMode(isMasterProfile);
+		trackModeButton.setToggleState(!isMasterProfile, juce::dontSendNotification);
+		masterModeButton.setToggleState(isMasterProfile, juce::dontSendNotification);
 		updateProfileList();
-		const int newProfileIndex = engine.getProfileCount(true) - 1;
+		const int newProfileIndex = engine.getProfileCount(isMasterProfile) - 1;
 		profileComboBox.setSelectedItemIndex(newProfileIndex, juce::dontSendNotification);
 		audioProcessor.setProfileIndex(newProfileIndex);
 		return true;
@@ -275,6 +276,7 @@ void BalancerAudioProcessorEditor::handleLearnClicked()
 
 void BalancerAudioProcessorEditor::handleProfileCreatorClicked()
 {
+	profileCreatorComponent.setMasterMode(isMasterMode);
 	profileCreatorComponent.setBounds(getLocalBounds());
 	profileCreatorComponent.setVisible(true);
 	profileCreatorComponent.toFront(true);
