@@ -32,15 +32,21 @@ public:
     ProfileManager()
     {
         buildBuiltInProfiles();
-        loadUserProfiles();
+        loadUserProfiles(true);
+        loadUserProfiles(false);
     }
 
     const ReferenceProfile& getProfile(bool isMasterMode, int index) const noexcept
     {
         if (!isMasterMode)
         {
-            const int safeIndex = juce::jlimit(0, static_cast<int>(trackProfiles.size()) - 1, index);
-            return trackProfiles[static_cast<size_t>(safeIndex)];
+            const int builtInCount = static_cast<int>(trackProfiles.size());
+            const int userCount = trackUserProfileCount.load(std::memory_order_acquire);
+            const int totalCount = builtInCount + userCount;
+            const int safeIndex = juce::jlimit(0, juce::jmax(0, totalCount - 1), index);
+            if (safeIndex < builtInCount)
+                return trackProfiles[static_cast<size_t>(safeIndex)];
+            return trackUserProfiles[static_cast<size_t>(safeIndex - builtInCount)];
         }
 
         const int builtInCount = static_cast<int>(masterProfiles.size());
@@ -57,7 +63,7 @@ public:
     {
         return isMasterMode
             ? static_cast<int>(masterProfiles.size()) + userProfileCount.load(std::memory_order_acquire)
-            : static_cast<int>(trackProfiles.size());
+            : static_cast<int>(trackProfiles.size()) + trackUserProfileCount.load(std::memory_order_acquire);
     }
 
     juce::String getProfileName(bool isMasterMode, int index) const
@@ -67,7 +73,7 @@ public:
         return getProfile(isMasterMode, index).name;
     }
 
-    bool addUserProfile(const juce::String& profileName, const juce::String& profileDescription,
+    bool addUserProfile(bool isMasterMode, const juce::String& profileName, const juce::String& profileDescription,
         const std::array<float, numBands>& stereoDb, const std::array<float, numBands>& widthDb,
         juce::StringArray sourceTrackNames = {}, juce::StringArray skippedTrackDetails = {},
         int analyzedFrames = 0, int totalTrackCount = 0)
@@ -76,14 +82,16 @@ public:
         if (cleanName.isEmpty())
             return false;
 
-        const int currentCount = userProfileCount.load(std::memory_order_acquire);
+        const int currentCount = isMasterMode
+            ? userProfileCount.load(std::memory_order_acquire)
+            : trackUserProfileCount.load(std::memory_order_acquire);
         if (currentCount >= maxUserProfiles)
             return false;
 
         ReferenceProfile profile;
         profile.name = cleanName;
         profile.description = profileDescription.trim();
-        profile.isMaster = true;
+        profile.isMaster = isMasterMode;
         profile.isUserCreated = true;
         profile.targetStereoDb = stereoDb;
         profile.targetWidthDb = widthDb;
@@ -103,11 +111,19 @@ public:
                 return false;
         }
 
-        if (!writeUserProfiles(&profile))
+        if (!writeUserProfiles(isMasterMode, &profile))
             return false;
 
-        userProfiles[static_cast<size_t>(currentCount)] = std::move(profile);
-        userProfileCount.store(currentCount + 1, std::memory_order_release);
+        if (isMasterMode)
+        {
+            userProfiles[static_cast<size_t>(currentCount)] = std::move(profile);
+            userProfileCount.store(currentCount + 1, std::memory_order_release);
+        }
+        else
+        {
+            trackUserProfiles[static_cast<size_t>(currentCount)] = std::move(profile);
+            trackUserProfileCount.store(currentCount + 1, std::memory_order_release);
+        }
         return true;
     }
 
@@ -151,21 +167,25 @@ private:
         return p;
     }
 
-    juce::File getUserProfilesFile() const
+    juce::File getUserProfilesFile(bool isMasterMode) const
     {
+        const auto fileName = isMasterMode ? "UserProfiles.xml" : "UserTrackProfiles.xml";
         return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
-            .getChildFile("Altered Sound").getChildFile("Balancer").getChildFile("UserProfiles.xml");
+            .getChildFile("Altered Sound").getChildFile("Balancer").getChildFile(fileName);
     }
 
-    bool writeUserProfiles(const ReferenceProfile* additionalProfile = nullptr) const
+    bool writeUserProfiles(bool isMasterMode, const ReferenceProfile* additionalProfile = nullptr) const
     {
-        const auto file = getUserProfilesFile();
+        const auto file = getUserProfilesFile(isMasterMode);
         const auto directory = file.getParentDirectory();
         if (!directory.exists() && directory.createDirectory().failed())
             return false;
 
         juce::XmlElement root("BALANCER_USER_PROFILES");
-        const int count = userProfileCount.load(std::memory_order_acquire);
+        const int count = isMasterMode
+            ? userProfileCount.load(std::memory_order_acquire)
+            : trackUserProfileCount.load(std::memory_order_acquire);
+        const auto& profiles = isMasterMode ? userProfiles : trackUserProfiles;
         auto writeOne = [&](const ReferenceProfile& profile)
         {
             auto* node = root.createNewChildElement("PROFILE");
@@ -192,15 +212,15 @@ private:
         };
 
         for (int i = 0; i < count; ++i)
-            writeOne(userProfiles[static_cast<size_t>(i)]);
+            writeOne(profiles[static_cast<size_t>(i)]);
         if (additionalProfile != nullptr)
             writeOne(*additionalProfile);
         return file.replaceWithText(root.toString());
     }
 
-    void loadUserProfiles()
+    void loadUserProfiles(bool isMasterMode)
     {
-        const auto file = getUserProfilesFile();
+        const auto file = getUserProfilesFile(isMasterMode);
         if (!file.existsAsFile())
             return;
         auto xml = juce::XmlDocument::parse(file);
@@ -216,7 +236,7 @@ private:
             ReferenceProfile profile;
             profile.name = node->getStringAttribute("name").trim();
             profile.description = node->getStringAttribute("description");
-            profile.isMaster = true;
+            profile.isMaster = isMasterMode;
             profile.isUserCreated = true;
             profile.analyzedTrackCount = node->getIntAttribute("analyzedTrackCount", 0);
             profile.totalTrackCount = node->getIntAttribute("totalTrackCount", 0);
@@ -257,9 +277,17 @@ private:
                 profile.targetWidthDb[static_cast<size_t>(b)] = static_cast<float>(width);
             }
             if (valid)
-                userProfiles[static_cast<size_t>(loaded++)] = std::move(profile);
+            {
+                if (isMasterMode)
+                    userProfiles[static_cast<size_t>(loaded++)] = std::move(profile);
+                else
+                    trackUserProfiles[static_cast<size_t>(loaded++)] = std::move(profile);
+            }
         }
-        userProfileCount.store(loaded, std::memory_order_release);
+        if (isMasterMode)
+            userProfileCount.store(loaded, std::memory_order_release);
+        else
+            trackUserProfileCount.store(loaded, std::memory_order_release);
     }
 
     void buildBuiltInProfiles()
@@ -283,4 +311,6 @@ private:
     std::vector<ReferenceProfile> masterProfiles;
     std::array<ReferenceProfile, maxUserProfiles> userProfiles{};
     std::atomic<int> userProfileCount{ 0 };
+    std::array<ReferenceProfile, maxUserProfiles> trackUserProfiles{};
+    std::atomic<int> trackUserProfileCount{ 0 };
 };
