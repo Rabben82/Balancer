@@ -311,9 +311,12 @@ public:
         // Track uses a stronger curve so useful width matching is available
         // through the middle of the control range. Both reach 100% at the top.
         const float stereoInput = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
+        // Master keeps the proven square-root response. Track is deliberately
+        // more aggressive for this listening test; the previous Track baseline
+        // is exactly the same square-root curve used by Master.
         const float stereoScale = isMasterMode
             ? std::sqrt(stereoInput)
-            : std::pow(stereoInput, 0.35f);
+            : std::pow(stereoInput, 0.20f);
 
         // Least-squares fit of the complete learned width-difference curve
         // to the actual low/high shelf response curves.
