@@ -90,12 +90,12 @@ public:
 	}
 
 	bool addUserProfile(const juce::String& name, const juce::String& description,
-		const std::array<float, AudioAnalyzer::numBands>& midDb,
-		const std::array<float, AudioAnalyzer::numBands>& sideDb,
+		const std::array<float, AudioAnalyzer::numBands>& stereoDb,
+		const std::array<float, AudioAnalyzer::numBands>& widthDb,
 		juce::StringArray sourceTrackNames = {}, juce::StringArray skippedTrackDetails = {},
 		int analyzedFrames = 0, int totalTrackCount = 0)
 	{
-		return profileManager.addUserProfile(name, description, midDb, sideDb,
+		return profileManager.addUserProfile(name, description, stereoDb, widthDb,
 			std::move(sourceTrackNames), std::move(skippedTrackDetails),
 			analyzedFrames, totalTrackCount);
 	}
