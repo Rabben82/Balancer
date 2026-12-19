@@ -114,6 +114,7 @@ private:
 public:
     static constexpr int numBands = AudioAnalyzer::numBands;
 
+    float getMatchAmountPct() const noexcept { return diagnosticMatchAmountPct.load(std::memory_order_relaxed); }
     float getStereoLowCorrectionDb() const noexcept { return diagnosticLowCorrectionDb.load(std::memory_order_relaxed); }
     float getStereoHighCorrectionDb() const noexcept { return diagnosticHighCorrectionDb.load(std::memory_order_relaxed); }
     bool hasLearnedStereoProfile() const noexcept { return diagnosticLearnedProfileValid.load(std::memory_order_relaxed); }
@@ -301,6 +302,7 @@ public:
         if (numChannels == 0 || numSamples == 0)
             return;
 
+        diagnosticMatchAmountPct.store(matchAmountPct, std::memory_order_relaxed);
         const float matchScale = juce::jlimit(0.0f, 1.0f, matchAmountPct * 0.01f);
         const float stereoScale = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
 
@@ -678,6 +680,7 @@ private:
     float tiltLowCosOmega = 0.0f, tiltLowSinOmega = 0.0f;
     float tiltHighCosOmega = 0.0f, tiltHighSinOmega = 0.0f;
 
+    std::atomic<float> diagnosticMatchAmountPct{ 0.0f };
     std::atomic<float> diagnosticLowCorrectionDb{ 0.0f };
     std::atomic<float> diagnosticHighCorrectionDb{ 0.0f };
     std::atomic<bool> diagnosticLearnedProfileValid{ false };
