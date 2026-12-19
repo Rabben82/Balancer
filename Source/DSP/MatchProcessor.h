@@ -166,7 +166,7 @@ public:
             const double omega = 2.0 * juce::MathConstants<double>::pi * safeFreq / sampleRate;
             bandCosOmega[idx] = static_cast<float>(std::cos(omega));
             bandSinOmega[idx] = static_cast<float>(std::sin(omega));
-            targetMidGainDb[idx] = smoothedMidGainDb[idx] = 0.0f;
+            targetStereoGainDb[idx] = smoothedStereoGainDb[idx] = 0.0f;
             diagnosticRequestedMidGainDb[idx].store(0.0f, std::memory_order_relaxed);
             diagnosticAppliedMidResponseDb[idx].store(0.0f, std::memory_order_relaxed);
         }
@@ -237,8 +237,8 @@ public:
 
     void reset()
     {
-        for (auto& filter : midFilters)
-            filter.reset();
+        for (auto& filter : leftMatchFilters) filter.reset();
+        for (auto& filter : rightMatchFilters) filter.reset();
 
         sideLowShelf.reset();
         sideHighShelf.reset();
@@ -259,7 +259,7 @@ public:
         tiltLowSide.reset();
         tiltHighSide.reset();
 
-        smoothedMidGainDb.fill(0.0f);
+        smoothedStereoGainDb.fill(0.0f);
         for (auto& value : diagnosticRequestedMidGainDb)
             value.store(0.0f, std::memory_order_relaxed);
         for (auto& value : diagnosticAppliedMidResponseDb)
@@ -322,16 +322,14 @@ public:
                 if (matchScale > 0.0001f)
                 {
                     const float tonalDifference =
-                        targetProfile.targetMidDb[idx] - learnedProfile.midDb[idx];
+                        targetProfile.targetStereoDb[idx] - learnedProfile.stereoDb[idx];
                     targetMid = juce::jlimit(-9.0f, 9.0f, tonalDifference * 0.75f) * matchScale;
                 }
 
                 // Compare the frequency-dependent Side/Mid ratio, not the
                 // absolute Side level. The common Mid normalization cancels out.
-                const float learnedWidthDb = juce::jlimit(
-                    -120.0f, 6.0f, learnedProfile.sideDb[idx] - learnedProfile.midDb[idx]);
-                const float targetWidthDb = juce::jlimit(
-                    -36.0f, 6.0f, targetProfile.targetSideDb[idx] - targetProfile.targetMidDb[idx]);
+                const float learnedWidthDb = juce::jlimit(-120.0f, 18.0f, learnedProfile.widthDb[idx]);
+                const float targetWidthDb = juce::jlimit(-60.0f, 18.0f, targetProfile.targetWidthDb[idx]);
                 const float widthDifferenceDb = juce::jlimit(
                     -24.0f, 18.0f, targetWidthDb - learnedWidthDb);
 
@@ -408,27 +406,33 @@ public:
 
             const float l = left[i];
             const float r = right != nullptr ? right[i] : l;
-            float mid = 0.5f * (l + r);
-            float side = right != nullptr ? 0.5f * (l - r) : 0.0f;
+            const float inputMid = 0.5f * (l + r);
+            const float inputSide = right != nullptr ? 0.5f * (l - r) : 0.0f;
 
             // Measure the incoming Mid and Side components before either EQ.
             for (int band = 0; band < numDiagnosticBands; ++band)
             {
                 const auto index = static_cast<size_t>(band);
-                const float midBand = midBandInputMonitors[index].processSample(mid);
-                const float sideBand = sideBandInputMonitors[index].processSample(side);
+                const float midBand = midBandInputMonitors[index].processSample(inputMid);
+                const float sideBand = sideBandInputMonitors[index].processSample(inputSide);
                 midInputBandPower[index] += static_cast<double>(midBand) * midBand;
                 sideInputBandPower[index] += static_cast<double>(sideBand) * sideBand;
             }
 
+            float processedLeft = l;
+            float processedRight = r;
             for (int b = 0; b < numBands; ++b)
             {
                 const auto idx = static_cast<size_t>(b);
-                // Run even at 0 dB so filter state never becomes stale while bypassed.
-                mid = midFilters[idx].processSample(mid);
+                // Identical EQ coefficients on L/R preserve the original frequency-dependent stereo balance.
+                processedLeft = leftMatchFilters[idx].processSample(processedLeft);
+                if (right != nullptr)
+                    processedRight = rightMatchFilters[idx].processSample(processedRight);
             }
+            float mid = 0.5f * (processedLeft + processedRight);
+            float side = right != nullptr ? 0.5f * (processedLeft - processedRight) : 0.0f;
 
-            // Measure Mid after its 32-band EQ, before optional Tilt.
+            // Measure Mid after the common stereo Match EQ, before Stereo Match and Tilt.
             for (int band = 0; band < numDiagnosticBands; ++band)
             {
                 const auto index = static_cast<size_t>(band);
@@ -569,14 +573,16 @@ private:
         {
             const auto idx = static_cast<size_t>(b);
             if (immediate)
-                smoothedMidGainDb[idx] = targetMidGainDb[idx];
+                smoothedStereoGainDb[idx] = targetStereoGainDb[idx];
             else
-                smoothedMidGainDb[idx] += coeffSmoothingAlpha *
-                    (targetMidGainDb[idx] - smoothedMidGainDb[idx]);
+                smoothedStereoGainDb[idx] += coeffSmoothingAlpha *
+                    (targetStereoGainDb[idx] - smoothedStereoGainDb[idx]);
 
             // Always refresh coefficients, including the return to 0 dB.
-            midFilters[idx].setPeak(bandCosOmega[idx], bandSinOmega[idx],
-                                    bandQ, smoothedMidGainDb[idx]);
+            leftMatchFilters[idx].setPeak(bandCosOmega[idx], bandSinOmega[idx],
+                                    bandQ, smoothedStereoGainDb[idx]);
+            rightMatchFilters[idx].setPeak(bandCosOmega[idx], bandSinOmega[idx],
+                                    bandQ, smoothedStereoGainDb[idx]);
         }
 
         // Refresh the diagnostic response at roughly 10 Hz. The calculation
@@ -593,7 +599,7 @@ private:
                     2.0 * juce::MathConstants<double>::pi * safeFrequency / sampleRate);
                 float combinedResponseDb = 0.0f;
                 for (int filterBand = 0; filterBand < numBands; ++filterBand)
-                    combinedResponseDb += midFilters[static_cast<size_t>(filterBand)].getMagnitudeDb(omega);
+                    combinedResponseDb += leftMatchFilters[static_cast<size_t>(filterBand)].getMagnitudeDb(omega);
 
                 diagnosticAppliedMidResponseDb[probeIndex].store(
                     combinedResponseDb, std::memory_order_relaxed);
@@ -657,8 +663,8 @@ private:
     float smoothedLowBandRatio = 1.0f;
     float smoothedHighBandRatio = 1.0f;
 
-    std::array<float, numBands> targetMidGainDb{};
-    std::array<float, numBands> smoothedMidGainDb{};
+    std::array<float, numBands> targetStereoGainDb{};
+    std::array<float, numBands> smoothedStereoGainDb{};
     std::array<std::atomic<float>, numBands> diagnosticRequestedMidGainDb{};
     std::array<std::atomic<float>, numBands> diagnosticAppliedMidResponseDb{};
     std::array<std::atomic<float>, numDiagnosticBands> diagnosticMidInputDb{};
@@ -675,7 +681,8 @@ private:
     float smoothedSideLowGainDb = 0.0f;
     float smoothedSideHighGainDb = 0.0f;
 
-    std::array<Biquad, numBands> midFilters;
+    std::array<Biquad, numBands> leftMatchFilters;
+    std::array<Biquad, numBands> rightMatchFilters;
     Biquad sideLowShelf;
     Biquad sideHighShelf;
     Biquad lowBandInputMonitor;
