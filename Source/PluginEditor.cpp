@@ -642,7 +642,7 @@ void BalancerAudioProcessorEditor::paint(juce::Graphics& g)
 
 		g.setColour(BalancerTheme::textMuted);
 		g.setFont(juce::FontOptions(9.0f, juce::Font::bold));
-		g.drawText("MID / SIDE CORRECTION", 0, stereoMatchValueLabel.getBottom() - 1, getWidth(), 13, juce::Justification::centred);
+		g.drawText("MATCH / STEREO DIAGNOSTICS", 0, stereoMatchValueLabel.getBottom() - 1, getWidth(), 13, juce::Justification::centred);
 	}
 
 	// --- SEKTION 3: TILT & OUTPUT ETIKETTER ---
