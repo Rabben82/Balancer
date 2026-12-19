@@ -482,7 +482,6 @@ public:
                 std::array<double, numBands> currentResponse{};
                 std::array<double, numBands> desiredResponse{};
                 std::array<double, numBands> residual{};
-                std::array<double, numBands> responseMeanDerivative{};
                 std::array<std::array<double, numBands>, numBands> jacobian{};
                 std::array<std::array<double, numBands>, numBands> normalMatrix{};
                 std::array<double, numBands> normalVector{};
@@ -569,6 +568,9 @@ public:
                 for (int row = 0; row < numBands; ++row)
                 {
                     const auto i = static_cast<size_t>(row);
+                    if (!trackBandHasSignal[i])
+                        continue;
+
                     for (int column = 0; column < numBands; ++column)
                     {
                         const auto j = static_cast<size_t>(column);
