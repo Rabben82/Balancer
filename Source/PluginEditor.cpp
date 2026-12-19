@@ -414,6 +414,10 @@ void BalancerAudioProcessorEditor::timerCallback()
 	std::array<float, AudioAnalyzer::numBands> appliedEqDb{};
 	engine.copyMatchEqDiagnostics(sourceEqDb, referenceEqDb, differenceEqDb,
 	                              requestedEqDb, appliedEqDb);
+	std::array<float, AudioAnalyzer::numBands> actualInputShapeDb{};
+	std::array<float, AudioAnalyzer::numBands> actualOutputShapeDb{};
+	engine.copyActualSpectrumDiagnostics(actualInputShapeDb, actualOutputShapeDb);
+	const bool hasActualSpectrum = engine.hasActualSpectrumDiagnostics();
 
 	std::array<float, MatchProcessor::numDiagnosticBands> midInputDb{};
 	std::array<float, MatchProcessor::numDiagnosticBands> midOutputDb{};
@@ -423,7 +427,7 @@ void BalancerAudioProcessorEditor::timerCallback()
 
 	// Profile values are mean-normalized spectral shape values, not absolute track levels.
 	// REM is estimated as profile difference minus the complete EQ response at each band center.
-	juce::String eqDiagnosticLines = "BAND  SRC  REF  DIFF  REQ  APP  REM (dB)";
+	juce::String eqDiagnosticLines = "BAND  IN  OUT  REF  ERR (dB)";
 	for (int row = 0; row < 16; ++row)
 	{
 		juce::String line;
@@ -435,18 +439,21 @@ void BalancerAudioProcessorEditor::timerCallback()
 			const juce::String frequencyLabel = frequencyKhz >= 1.0f
 				? juce::String(frequencyKhz, 1) + "k"
 				: juce::String(juce::roundToInt(frequencyKhz * 1000.0f)) + "Hz";
-			const float remainingDb = differenceEqDb[index] - appliedEqDb[index];
-			const auto profileValue = [&compactDb, hasStereoLearn](float value)
+			const auto measuredValue = [&compactDb, hasActualSpectrum](float value)
+			{
+				return hasActualSpectrum ? compactDb(value) : juce::String("--");
+			};
+			const auto referenceValue = [&compactDb, hasStereoLearn](float value)
 			{
 				return hasStereoLearn ? compactDb(value) : juce::String("--");
 			};
+			const float measuredErrorDb = actualOutputShapeDb[index] - referenceEqDb[index];
 			const juce::String entry = frequencyLabel
-				+ " S" + profileValue(sourceEqDb[index])
-				+ " R" + profileValue(referenceEqDb[index])
-				+ " D" + profileValue(differenceEqDb[index])
-				+ " Q" + profileValue(requestedEqDb[index])
-				+ " A" + profileValue(appliedEqDb[index])
-				+ " X" + profileValue(remainingDb);
+				+ " I" + measuredValue(actualInputShapeDb[index])
+				+ " O" + measuredValue(actualOutputShapeDb[index])
+				+ " R" + referenceValue(referenceEqDb[index])
+				+ " E" + (hasActualSpectrum && hasStereoLearn
+					? compactDb(measuredErrorDb) : juce::String("--"));
 			line += (line.isEmpty() ? "" : "  |  ") + entry;
 		}
 		eqDiagnosticLines += "\n" + line;
@@ -475,7 +482,7 @@ void BalancerAudioProcessorEditor::timerCallback()
 		+ " | HIGH " + signedDb(highCorrection)
 		+ "\nMATCH INPUT " + juce::String(effectiveMatchAmount, 1) + "%"
 		+ " | L/R EQ DIFF " + juce::String(matchEqLrResponseDifferenceDb, 4) + " dB"
-		+ "\nPROFILE SHAPE dB: SRC=LEARNED REF=PROFILE DIFF=REF-SRC Q=REQ A=EQ RESPONSE X=EST.REM"
+		+ "\nMEASURED SHAPE dB: IN=REAL INPUT OUT=AFTER MATCH EQ REF=PROFILE ERR=OUT-REF"
 		+ "\n" + eqDiagnosticLines
 		+ "\n" + signalDiagnosticLines,
 		juce::dontSendNotification);
