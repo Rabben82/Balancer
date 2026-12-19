@@ -391,6 +391,7 @@ void BalancerAudioProcessorEditor::timerCallback()
 
 	// Visa de korrigeringar som Learn faktiskt beräknar för Stereo Match.
 	const float effectiveMatchAmount = engine.getMatchAmountPct();
+	const float matchEqLrResponseDifferenceDb = engine.getMatchEqLrResponseDifferenceDb();
 	const bool hasStereoLearn = engine.hasLearnedStereoProfile();
 	const float lowCorrection = engine.getStereoLowCorrectionDb();
 	const float highCorrection = engine.getStereoHighCorrectionDb();
@@ -438,7 +439,7 @@ void BalancerAudioProcessorEditor::timerCallback()
 	const std::array<juce::String, MatchProcessor::numDiagnosticBands> bandNames{
 		"LOW", "MID", "HIGH"
 	};
-	juce::String signalDiagnosticLines = "SIGNAL DELTA dB (WIDTH = SIDE delta - MID delta)";
+	juce::String signalDiagnosticLines = "BROAD-BAND M/S LEVEL DELTA dB (WIDTH = SIDE delta - MID delta)";
 	for (int band = 0; band < MatchProcessor::numDiagnosticBands; ++band)
 	{
 		const auto index = static_cast<size_t>(band);
@@ -458,6 +459,7 @@ void BalancerAudioProcessorEditor::timerCallback()
 		+ " | HIGH " + signedDb(highCorrection)
 		+ " / BAND " + (hasMeasuredHighBand ? signedDb(measuredHighDelta) : juce::String("--"))
 		+ "\nMATCH INPUT " + juce::String(effectiveMatchAmount, 1) + "%"
+		+ "\nMATCH EQ L/R RESPONSE DIFF: " + juce::String(matchEqLrResponseDifferenceDb, 4) + " dB (max, 32 band centers)"
 		+ "\nREQ/APPLIED (dB):\n" + eqDiagnosticLines
 		+ "\n" + signalDiagnosticLines,
 		juce::dontSendNotification);
