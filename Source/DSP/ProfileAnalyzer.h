@@ -163,7 +163,7 @@ private:
 
         if (reader->numChannels < 1 || reader->lengthInSamples < fftSize)
         {
-            result.error = "Audio must contain at least one channel and 4096 samples.";
+            result.error = "Audio must contain at least one channel and 32768 samples.";
             return result;
         }
 
