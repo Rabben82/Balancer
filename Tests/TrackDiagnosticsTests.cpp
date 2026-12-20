@@ -6,6 +6,7 @@
 #include "MatchProcessor.h"
 #include "ProfileAnalyzer.h"
 #include "BalancerEngine.h"
+#include "LearnedProfileState.h"
 
 #include <atomic>
 #include <chrono>
@@ -14,8 +15,10 @@
 #include <cstdio>
 #include <fstream>
 #include <limits>
+#include <numeric>
 #include <random>
 #include <thread>
+#include <type_traits>
 #if JUCE_WINDOWS
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -26,14 +29,25 @@
 using Bands = std::array<float, MatchProcessor::numBands>;
 using Snapshot = MatchProcessor::TrackDiagnosticsSnapshot;
 constexpr int numBands = MatchProcessor::numBands;
+constexpr int compactGroups = 32;
 
 int runTonalMeasurementTests();
 
 struct MatchProcessorTestAccess
 {
+    struct CompactNode
+    {
+        int band = 0;
+        double weight = 0.0;
+        MatchProcessor::ProbeTrigonometry probe{};
+    };
+
     static bool controlStep(MatchProcessor& mp) { return mp.computeTrackControlStep(); }
     static bool legacyControlStep(MatchProcessor& mp) { return mp.computeLegacyTrackControlStep(); }
     static bool jointSolverFinished(const MatchProcessor& mp) { return mp.jointSolverStepDb < 0.015625f; }
+    static bool usesWeightedModel(const MatchProcessor& mp) { return mp.jointSolverWeighted; }
+    static size_t weightedNodeCount(const MatchProcessor& mp) { return mp.weightedNodeCount; }
+    static Bands jointSolverGains(const MatchProcessor& mp) { return mp.jointSolverGains; }
     static void stopControlThread(MatchProcessor& mp) { mp.stopControlThreadForRelease(); }
     static void stopControlOnly(MatchProcessor& mp) { mp.stopControlThread(); }
     static juce::Thread::ThreadID controlThreadId(const MatchProcessor& mp) { return mp.getThreadId(); }
@@ -123,7 +137,392 @@ struct MatchProcessorTestAccess
     {
         return mp.targetGainDb[static_cast<size_t>(band)].load(std::memory_order_relaxed);
     }
+
+    static float rawResponseAt(const MatchProcessor& mp, const Bands& gains, float frequency)
+    {
+        const float omega = static_cast<float>(2.0 * juce::MathConstants<double>::pi * frequency / mp.sampleRate);
+        float result = 0.0f;
+        for (size_t i = 0; i < gains.size(); ++i)
+        {
+            MatchProcessor::Biquad filter;
+            filter.setPeak(mp.bandCosOmega[i], mp.bandSinOmega[i], 3.6f, gains[i]);
+            result += filter.getMagnitudeDb(omega);
+        }
+        return result;
+    }
+
+    static bool compareBinWeightedResponses(MatchProcessor& mp, const Bands& gains,
+                                            const std::vector<double>& firstPower,
+                                            const std::vector<double>& wholePower,
+                                            const std::vector<int>& bands,
+                                            const Bands& measuredTransfer)
+    {
+        using Clock = std::chrono::steady_clock;
+        const auto started = Clock::now();
+        std::vector<MatchProcessor::ProbeTrigonometry> probes(firstPower.size());
+        std::vector<float> transferPower(firstPower.size(), 1.0f);
+        for (size_t bin = 1; bin < probes.size(); ++bin)
+        {
+            const double omega = 2.0 * juce::MathConstants<double>::pi * bin / AudioAnalyzer::fftSize;
+            probes[bin] = { static_cast<float>(std::cos(omega)), static_cast<float>(std::sin(omega)),
+                            static_cast<float>(std::cos(2.0 * omega)), static_cast<float>(std::sin(2.0 * omega)) };
+        }
+        std::array<MatchProcessor::Biquad, numBands> filters{};
+        for (size_t i = 0; i < gains.size(); ++i)
+            filters[i].setPeak(mp.bandCosOmega[i], mp.bandSinOmega[i], 3.6f, gains[i]);
+        const auto probesReady = Clock::now();
+        for (size_t bin = 1; bin < probes.size(); ++bin)
+        {
+            float db = 0.0f;
+            for (const auto& filter : filters)
+                db += filter.getMagnitudeDb(probes[bin]);
+            transferPower[bin] = std::pow(10.0f, db / 10.0f);
+        }
+        const auto responseReady = Clock::now();
+        std::array<Bands, 3> curves{};
+        for (int kind = 0; kind < 3; ++kind)
+        {
+            std::array<double, numBands> weighted{}, total{};
+            for (size_t bin = 1; bin < probes.size(); ++bin)
+            {
+                const double weight = kind == 0 ? 1.0 : kind == 1 ? firstPower[bin] : wholePower[bin];
+                const auto band = static_cast<size_t>(bands[bin]);
+                weighted[band] += weight * transferPower[bin];
+                total[band] += weight;
+            }
+            float mean = 0.0f;
+            for (size_t band = 0; band < curves[kind].size(); ++band)
+            {
+                curves[kind][band] = static_cast<float>(10.0 * std::log10(
+                    std::max(1.0e-20, weighted[band] / std::max(1.0e-20, total[band]))));
+                mean += curves[kind][band];
+            }
+            mean /= numBands;
+            for (auto& value : curves[kind]) value -= mean;
+        }
+        const auto integrationReady = Clock::now();
+        Bands raw{}, center{};
+        mp.calculateResponse(gains, raw, center);
+        std::array<double, 4> highSq{};
+        for (int band = 22; band < numBands; ++band)
+        {
+            const auto i = static_cast<size_t>(band);
+            const std::array<float, 4> estimates{center[i], curves[0][i], curves[1][i], curves[2][i]};
+            for (size_t k = 0; k < estimates.size(); ++k)
+                highSq[k] += std::pow(estimates[k] - measuredTransfer[i], 2.0f);
+            std::printf("BINMODEL %.0f actual=%+.3f center=%+.3f uniform=%+.3f learn=%+.3f oracle=%+.3f\n",
+                        mp.centerFreqs[i], measuredTransfer[i], estimates[0], estimates[1], estimates[2], estimates[3]);
+        }
+        std::printf("BINMODEL high RMS center=%.4f uniform=%.4f learn=%.4f oracle=%.4f\n",
+                    std::sqrt(highSq[0] / 10), std::sqrt(highSq[1] / 10),
+                    std::sqrt(highSq[2] / 10), std::sqrt(highSq[3] / 10));
+
+        volatile double sink = 0.0;
+        const auto benchStart = Clock::now();
+        for (int candidate = 0; candidate < 64; ++candidate)
+        {
+            const auto i = static_cast<size_t>(candidate / 2);
+            MatchProcessor::Biquad filter;
+            filter.setPeak(mp.bandCosOmega[i], mp.bandSinOmega[i], 3.6f,
+                           gains[i] + (candidate % 2 == 0 ? -0.5f : 0.5f));
+            double sum = 0.0;
+            for (size_t bin = 1; bin < probes.size(); ++bin)
+                sum += filter.getMagnitudeDb(probes[bin]) * wholePower[bin];
+            sink = sink + sum;
+        }
+        const auto benchEnd = Clock::now();
+        const auto ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+        std::printf("BINMODEL ms prepare-probes=%.3f all-filter-response=%.3f 3-integrations=%.3f "
+                    "64-single-filter-evaluations-only=%.3f sink=%.4g\n",
+                    ms(started, probesReady), ms(probesReady, responseReady), ms(responseReady, integrationReady),
+                    ms(benchStart, benchEnd), static_cast<double>(sink));
+        return highSq[2] / 10.0 < 0.01 && highSq[2] < highSq[0];
+    }
+
+    static std::vector<CompactNode> makeCompactNodes(const std::vector<double>& power,
+                                                     const std::vector<int>& mapping, int groups)
+    {
+        struct Group { double power = 0.0, weightedBin = 0.0; };
+        std::array<int, numBands> first{}, last{};
+        first.fill(static_cast<int>(power.size()));
+        for (size_t bin = 1; bin < power.size(); ++bin)
+        {
+            const auto band = static_cast<size_t>(mapping[bin]);
+            first[band] = std::min(first[band], static_cast<int>(bin));
+            last[band] = static_cast<int>(bin);
+        }
+        std::vector<Group> grouped(static_cast<size_t>(numBands * groups));
+        for (size_t bin = 1; bin < power.size(); ++bin)
+        {
+            const int band = mapping[bin];
+            const int slot = std::min(groups - 1, (static_cast<int>(bin) - first[static_cast<size_t>(band)])
+                * groups / (last[static_cast<size_t>(band)] - first[static_cast<size_t>(band)] + 1));
+            auto& g = grouped[static_cast<size_t>(band * groups + slot)];
+            g.power += power[bin];
+            g.weightedBin += power[bin] * static_cast<double>(bin);
+        }
+        std::vector<CompactNode> nodes;
+        nodes.reserve(grouped.size());
+        for (int band = 0; band < numBands; ++band)
+        {
+            double total = 0.0;
+            for (int slot = 0; slot < groups; ++slot)
+                total += grouped[static_cast<size_t>(band * groups + slot)].power;
+            if (total <= 0.0) return {};
+            for (int slot = 0; slot < groups; ++slot)
+            {
+                const auto& group = grouped[static_cast<size_t>(band * groups + slot)];
+                if (group.power <= 0.0) continue;
+                const double omega = 2.0 * juce::MathConstants<double>::pi
+                    * (group.weightedBin / group.power) / AudioAnalyzer::fftSize;
+                nodes.push_back({ band, group.power / total,
+                    { static_cast<float>(std::cos(omega)), static_cast<float>(std::sin(omega)),
+                      static_cast<float>(std::cos(2.0 * omega)), static_cast<float>(std::sin(2.0 * omega)) } });
+            }
+        }
+        return nodes;
+    }
+
+    static Bands compactResponse(const MatchProcessor& mp, const Bands& gains,
+                                 const std::vector<CompactNode>& nodes)
+    {
+        std::array<MatchProcessor::Biquad, numBands> filters{};
+        for (size_t i = 0; i < gains.size(); ++i)
+            filters[i].setPeak(mp.bandCosOmega[i], mp.bandSinOmega[i], 3.6f, gains[i]);
+        std::array<double, numBands> energy{};
+        for (const auto& node : nodes)
+        {
+            float db = 0.0f;
+            for (const auto& filter : filters) db += filter.getMagnitudeDb(node.probe);
+            energy[static_cast<size_t>(node.band)] += node.weight * std::pow(10.0, db / 10.0);
+        }
+        Bands response{};
+        float mean = 0.0f;
+        for (size_t i = 0; i < response.size(); ++i)
+        {
+            response[i] = static_cast<float>(10.0 * std::log10(std::max(energy[i], 1.0e-20)));
+            mean += response[i];
+        }
+        mean /= numBands;
+        for (auto& value : response) value -= mean;
+        return response;
+    }
+
+    static Bands exactBinResponse(const MatchProcessor& mp, const Bands& gains,
+                                  const std::vector<double>& weights, const std::vector<int>& mapping)
+    {
+        std::array<MatchProcessor::Biquad, numBands> filters{};
+        for (size_t i = 0; i < gains.size(); ++i)
+            filters[i].setPeak(mp.bandCosOmega[i], mp.bandSinOmega[i], 3.6f, gains[i]);
+        std::array<double, numBands> energy{}, total{};
+        for (size_t bin = 1; bin < weights.size(); ++bin)
+        {
+            const double omega = 2.0 * juce::MathConstants<double>::pi * bin / AudioAnalyzer::fftSize;
+            const MatchProcessor::ProbeTrigonometry probe{
+                static_cast<float>(std::cos(omega)), static_cast<float>(std::sin(omega)),
+                static_cast<float>(std::cos(2.0 * omega)), static_cast<float>(std::sin(2.0 * omega)) };
+            float db = 0.0f;
+            for (const auto& filter : filters) db += filter.getMagnitudeDb(probe);
+            const auto band = static_cast<size_t>(mapping[bin]);
+            energy[band] += weights[bin] * std::pow(10.0, db / 10.0);
+            total[band] += weights[bin];
+        }
+        Bands response{};
+        float mean = 0.0f;
+        for (size_t i = 0; i < response.size(); ++i)
+        {
+            response[i] = static_cast<float>(10.0 * std::log10(
+                std::max(energy[i] / std::max(total[i], 1.0e-20), 1.0e-20)));
+            mean += response[i];
+        }
+        mean /= numBands;
+        for (auto& value : response) value -= mean;
+        return response;
+    }
+
+    static Bands solveCompact(const MatchProcessor& mp, const Bands& target, const Bands& learned,
+                              const std::vector<CompactNode>& nodes, double& p99Ms, int& sweeps)
+    {
+        Bands gains{};
+        std::vector<float> raw(nodes.size(), 0.0f), chosenRaw(raw.size()), candidateRaw(raw.size());
+        const auto responseFor = [&](const std::vector<float>& values)
+        {
+            std::array<double, numBands> energy{};
+            for (size_t n = 0; n < nodes.size(); ++n)
+                energy[static_cast<size_t>(nodes[n].band)] += nodes[n].weight * std::pow(10.0, values[n] / 10.0);
+            Bands response{};
+            float mean = 0.0f;
+            for (size_t i = 0; i < response.size(); ++i)
+            {
+                response[i] = static_cast<float>(10.0 * std::log10(std::max(energy[i], 1.0e-20)));
+                mean += response[i];
+            }
+            mean /= numBands;
+            for (auto& value : response) value -= mean;
+            return response;
+        };
+        const auto cost = [&](const Bands& r)
+        {
+            double value = 0.0;
+            for (size_t i = 0; i < gains.size(); ++i)
+            {
+                const double e = r[i] - target[i];
+                value += e * e;
+                if (i > 0) { const double d = gains[i] - gains[i - 1]; value += 0.3 * d * d; }
+            }
+            return value;
+        };
+        double bestCost = cost(responseFor(raw));
+        float step = 2.0f;
+        std::vector<double> times;
+        for (sweeps = 0; step >= 0.015625f && sweeps < 1000; ++sweeps)
+        {
+            const auto begin = std::chrono::steady_clock::now();
+            bool improved = false;
+            for (size_t i = 0; i < gains.size(); ++i)
+            {
+                const float original = gains[i];
+                MatchProcessor::Biquad oldFilter;
+                oldFilter.setPeak(mp.bandCosOmega[i], mp.bandSinOmega[i], 3.6f, original);
+                float chosen = original;
+                for (float direction : { -1.0f, 1.0f })
+                {
+                    const float candidate = juce::jlimit(-15.0f, learned[i] > -60.0f ? 15.0f : 0.0f,
+                                                        original + direction * step);
+                    if (candidate == original) continue;
+                    MatchProcessor::Biquad next;
+                    next.setPeak(mp.bandCosOmega[i], mp.bandSinOmega[i], 3.6f, candidate);
+                    for (size_t n = 0; n < nodes.size(); ++n)
+                        candidateRaw[n] = raw[n] + next.getMagnitudeDb(nodes[n].probe)
+                            - oldFilter.getMagnitudeDb(nodes[n].probe);
+                    gains[i] = candidate;
+                    const double candidateCost = cost(responseFor(candidateRaw));
+                    if (candidateCost + 1.0e-7 < bestCost)
+                    {
+                        bestCost = candidateCost;
+                        chosen = candidate;
+                        chosenRaw = candidateRaw;
+                    }
+                }
+                gains[i] = chosen;
+                if (chosen != original) { improved = true; raw.swap(chosenRaw); }
+            }
+            times.push_back(std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - begin).count());
+            if (!improved) step *= 0.5f;
+        }
+        std::sort(times.begin(), times.end());
+        p99Ms = times.empty() ? 0.0 : times[static_cast<size_t>(0.99 * (times.size() - 1))];
+        return gains;
+    }
+
+    // Test-only reproduction of the joint objective, with a different
+    // adjacent-gain penalty above the selected boundary.
+    static Bands solveWithHighPenalty(MatchProcessor& mp, const Bands& target,
+                                      const Bands& learned, float highPenalty)
+    {
+        Bands gains{}, raw{}, response{};
+        mp.calculateResponse(gains, raw, response);
+        const auto cost = [&](const Bands& r, const Bands& g)
+        {
+            double result = 0.0;
+            for (size_t i = 0; i < g.size(); ++i)
+            {
+                const double error = r[i] - target[i];
+                result += error * error;
+                if (i > 0)
+                {
+                    const double delta = g[i] - g[i - 1];
+                    result += (i >= 22 ? highPenalty : 0.3f) * delta * delta;
+                }
+            }
+            return result;
+        };
+        double bestCost = cost(response, gains);
+        float step = 2.0f;
+        int sweeps = 0;
+        for (; step >= 0.015625f && sweeps < 2000; ++sweeps)
+        {
+            bool improved = false;
+            for (size_t i = 0; i < gains.size(); ++i)
+            {
+                const float original = gains[i];
+                MatchProcessor::Biquad oldFilter;
+                oldFilter.setPeak(mp.bandCosOmega[i], mp.bandSinOmega[i], 3.6f, original);
+                float chosen = original;
+                Bands chosenRaw = raw, chosenResponse = response;
+                for (float direction : { -1.0f, 1.0f })
+                {
+                    const float candidate = juce::jlimit(-15.0f, learned[i] > -60.0f ? 15.0f : 0.0f,
+                                                        original + direction * step);
+                    if (candidate == original)
+                        continue;
+                    MatchProcessor::Biquad filter;
+                    filter.setPeak(mp.bandCosOmega[i], mp.bandSinOmega[i], 3.6f, candidate);
+                    Bands candidateRaw{}, candidateResponse{};
+                    float mean = 0.0f;
+                    for (size_t probe = 0; probe < candidateRaw.size(); ++probe)
+                    {
+                        candidateRaw[probe] = raw[probe] + filter.getMagnitudeDb(mp.responseProbe[probe])
+                            - oldFilter.getMagnitudeDb(mp.responseProbe[probe]);
+                        mean += candidateRaw[probe];
+                    }
+                    mean /= static_cast<float>(numBands);
+                    for (size_t probe = 0; probe < candidateRaw.size(); ++probe)
+                        candidateResponse[probe] = candidateRaw[probe] - mean;
+                    gains[i] = candidate;
+                    const double candidateCost = cost(candidateResponse, gains);
+                    if (candidateCost + 1.0e-7 < bestCost)
+                    {
+                        bestCost = candidateCost;
+                        chosen = candidate;
+                        chosenRaw = candidateRaw;
+                        chosenResponse = candidateResponse;
+                    }
+                }
+                gains[i] = chosen;
+                if (chosen != original)
+                {
+                    improved = true;
+                    raw = chosenRaw;
+                    response = chosenResponse;
+                }
+            }
+            if (!improved)
+                step *= 0.5f;
+        }
+        std::printf("  model high penalty=%.2f sweeps=%d final step=%.6f\n", highPenalty, sweeps, step);
+        return gains;
+    }
 };
+
+struct AudioAnalyzerTestAccess
+{
+    static void pauseWorker(AudioAnalyzer& analyzer, bool pause)
+    {
+        analyzer.analysisWorkerPaused.store(pause, std::memory_order_release);
+    }
+
+    static juce::Thread::ThreadID workerThreadId(const AudioAnalyzer& analyzer)
+    {
+        return analyzer.worker.getThreadId();
+    }
+};
+
+#if JUCE_WINDOWS
+double threadCpuSeconds(HANDLE handle)
+{
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (handle == nullptr || !GetThreadTimes(handle, &created, &exited, &kernel, &user))
+        return -1.0;
+    ULARGE_INTEGER kernelTicks{}, userTicks{};
+    kernelTicks.LowPart = kernel.dwLowDateTime;
+    kernelTicks.HighPart = kernel.dwHighDateTime;
+    userTicks.LowPart = user.dwLowDateTime;
+    userTicks.HighPart = user.dwHighDateTime;
+    return static_cast<double>(kernelTicks.QuadPart + userTicks.QuadPart) * 1.0e-7;
+}
+#endif
 
 namespace
 {
@@ -148,6 +547,253 @@ void makeProfiles(AudioAnalyzer::SpectralProfile& learned, ProfileManager::Refer
         reference.targetStereoDb[band] = -20.0f + difference;
         reference.targetWidthDb[band] = -10.0f;
     }
+}
+
+void weightedProfileStateRoundTripAndRestorePublication()
+{
+    std::printf("Weighted Learn profile state and audio-thread publication\n");
+    AudioAnalyzer::SpectralProfile source;
+    source.isValid = true;
+    source.hasGroupWeights = true;
+    source.groupSampleRate = 48000.0f;
+    for (int band = 0; band < numBands; ++band)
+    {
+        const auto bandIndex = static_cast<size_t>(band);
+        source.stereoDb[bandIndex] = -24.0f + static_cast<float>(band) * 0.125f;
+        source.widthDb[bandIndex] = -12.0f;
+        for (int group = 0; group < AudioAnalyzer::spectralGroupsPerBand; ++group)
+        {
+            const auto index = static_cast<size_t>(band * AudioAnalyzer::spectralGroupsPerBand + group);
+            source.groupBin[index] = static_cast<float>(band + group + 1);
+            source.groupWeight[index] = group == 3 ? 1.0f : 0.0f;
+        }
+    }
+
+    juce::XmlElement xml("LEARNED_PROFILE");
+    LearnedProfileState::write(xml, source);
+    auto parsedXml = juce::XmlDocument::parse(xml.toString());
+    auto restored = parsedXml != nullptr ? LearnedProfileState::read(*parsedXml)
+                                         : AudioAnalyzer::SpectralProfile{};
+    std::printf("  profile round-trip: xml=%s valid=%d groups=%d sample-rate=%.1f stereo=%.3f bin=%.3f weight=%.3f\n",
+                parsedXml != nullptr ? "ok" : "bad", restored.isValid, restored.hasGroupWeights,
+                restored.groupSampleRate, restored.stereoDb[7],
+                restored.groupBin[static_cast<size_t>(7 * AudioAnalyzer::spectralGroupsPerBand + 3)],
+                restored.groupWeight[static_cast<size_t>(7 * AudioAnalyzer::spectralGroupsPerBand + 3)]);
+    check(restored.isValid && restored.hasGroupWeights
+          && restored.stereoDb[7] == source.stereoDb[7]
+          && restored.groupBin[static_cast<size_t>(7 * AudioAnalyzer::spectralGroupsPerBand + 3)]
+             == source.groupBin[static_cast<size_t>(7 * AudioAnalyzer::spectralGroupsPerBand + 3)],
+          "version 3 weighted profile serializes and restores the complete profile");
+
+    if (parsedXml != nullptr)
+    {
+        auto* groups = parsedXml->getChildByName("TRACK_GROUPS");
+        groups->setAttribute("weight3", "nan");
+        restored = LearnedProfileState::read(*parsedXml);
+        check(restored.isValid && !restored.hasGroupWeights,
+              "invalid group payload safely falls back to the valid tonal profile");
+    }
+
+    auto analyzer = std::make_unique<AudioAnalyzer>();
+    analyzer->prepare(48000.0, 64, 2);
+    analyzer->restoreLearnedProfile(source);
+    const auto pending = analyzer->getLearnedProfileForState();
+    check(pending.isValid && pending.hasGroupWeights,
+          "state snapshot can read a pending restore before an audio callback");
+    juce::AudioBuffer<float> block(2, 64);
+    analyzer->process(block);
+    const auto& active = analyzer->getLearnedProfile();
+    check(active.isValid && active.hasGroupWeights && active.stereoDb[7] == source.stereoDb[7],
+          "audio thread applies the complete restored profile at a block boundary");
+
+    analyzer->startLearn();
+    analyzer->process(block);
+    analyzer->stopLearn();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    for (int attempt = 0; attempt < 4; ++attempt)
+        analyzer->process(block);
+    check(analyzer->getLearnedProfile().isValid
+          && analyzer->getLearnedProfile().stereoDb[7] == source.stereoDb[7]
+          && analyzer->getLearnResult() == AudioAnalyzer::LearnResult::Idle,
+          "stopping an incomplete Learn preserves the last valid profile");
+
+    auto incompatible = std::make_unique<MatchProcessor>();
+    incompatible->prepare(44100.0, 64, 2);
+    MatchProcessorTestAccess::stopControlThread(*incompatible);
+    ProfileManager::ReferenceProfile reference;
+    for (size_t band = 0; band < reference.targetStereoDb.size(); ++band)
+        reference.targetStereoDb[band] = source.stereoDb[band] + (band < 16 ? 2.0f : -2.0f);
+    juce::AudioBuffer<float> matchBlock(2, 64);
+    incompatible->process(matchBlock, source, reference, 100.0f, 0.0f, 0.0f, false, 0, false);
+    MatchProcessorTestAccess::controlStep(*incompatible);
+    check(!MatchProcessorTestAccess::usesWeightedModel(*incompatible),
+          "incompatible Learn sample rate safely selects the center-frequency fallback");
+
+    auto concurrentSource = source;
+    concurrentSource.stereoDb.fill(1.0f);
+    analyzer->restoreLearnedProfile(concurrentSource);
+    analyzer->process(block);
+    std::atomic<bool> stopAudio{ false };
+    std::atomic<int> tornSnapshots{ 0 };
+    std::thread audio([&]
+    {
+        juce::AudioBuffer<float> audioBlock(2, 64);
+        while (!stopAudio.load(std::memory_order_acquire))
+        {
+            analyzer->process(audioBlock);
+            const auto& profile = analyzer->getLearnedProfile();
+            if (profile.isValid)
+                for (const float value : profile.stereoDb)
+                    if (value != profile.stereoDb[0])
+                    {
+                        tornSnapshots.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+        }
+    });
+    for (int iteration = 0; iteration < 200; ++iteration)
+    {
+        auto update = concurrentSource;
+        const float marker = static_cast<float>(iteration);
+        update.stereoDb.fill(marker);
+        analyzer->restoreLearnedProfile(update);
+        const auto snapshot = analyzer->getLearnedProfileForState();
+        if (snapshot.isValid)
+            for (const float value : snapshot.stereoDb)
+                if (value != snapshot.stereoDb[0])
+                {
+                    tornSnapshots.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                }
+    }
+    stopAudio.store(true, std::memory_order_release);
+    audio.join();
+    check(tornSnapshots.load(std::memory_order_relaxed) == 0,
+          "concurrent profile restore, audio consumption and state snapshots remain coherent");
+}
+
+void learnWorkerPublishesWeightedProfile()
+{
+    std::printf("Learn worker capture and publication\n");
+    constexpr double sampleRate = 48000.0;
+    constexpr int blockSize = 512;
+    constexpr int learnSamples = static_cast<int>(sampleRate * 5.0);
+    auto analyzer = std::make_unique<AudioAnalyzer>();
+    analyzer->prepare(sampleRate, blockSize, 2);
+    analyzer->startLearn();
+    juce::AudioBuffer<float> block(2, blockSize);
+    uint32_t noiseState = 0x12345678u;
+    const auto nextNoise = [&noiseState]()
+    {
+        noiseState = noiseState * 1664525u + 1013904223u;
+        return static_cast<float>((noiseState >> 8) * (1.0 / 16777216.0) * 2.0 - 1.0);
+    };
+
+    const auto learnStarted = std::chrono::steady_clock::now();
+    for (int offset = 0; offset < learnSamples && analyzer->isLearning(); offset += blockSize)
+    {
+        for (int sample = 0; sample < blockSize; ++sample)
+        {
+            block.setSample(0, sample, 0.1f * nextNoise());
+            block.setSample(1, sample, 0.1f * nextNoise());
+        }
+        analyzer->process(block);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    const auto finishDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (analyzer->isLearning() && std::chrono::steady_clock::now() < finishDeadline)
+    {
+        analyzer->process(block);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto learned = analyzer->getLearnedProfile();
+    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - learnStarted).count();
+    check(!analyzer->isLearning()
+          && analyzer->getLearnResult() == AudioAnalyzer::LearnResult::Succeeded
+          && learned.isValid && learned.hasGroupWeights
+          && std::abs(learned.groupSampleRate - static_cast<float>(sampleRate)) < 0.1f,
+          "worker completes five-second Learn and publishes valid weighted profile without audio-thread FFT");
+    std::printf("  worker Learn elapsed=%.3fs result=%d valid=%d weighted=%d\n",
+        elapsed, static_cast<int>(analyzer->getLearnResult()), learned.isValid, learned.hasGroupWeights);
+}
+
+void learnWorkerReportsQueueOverrun()
+{
+    std::printf("Learn worker queue-overrun handling\n");
+    auto analyzer = std::make_unique<AudioAnalyzer>();
+    analyzer->prepare(48000.0, 512, 2);
+    AudioAnalyzer::SpectralProfile previous;
+    previous.isValid = true;
+    previous.hasGroupWeights = true;
+    previous.groupSampleRate = 48000.0f;
+    previous.stereoDb.fill(-3.0f);
+    for (int band = 0; band < AudioAnalyzer::numBands; ++band)
+        previous.groupWeight[static_cast<size_t>(band * AudioAnalyzer::spectralGroupsPerBand)] = 1.0f;
+    analyzer->restoreLearnedProfile(previous);
+    juce::AudioBuffer<float> block(2, 512);
+    analyzer->process(block);
+    AudioAnalyzerTestAccess::pauseWorker(*analyzer, true);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    analyzer->startLearn();
+    for (int blocks = 0; blocks < 200 && analyzer->isLearning(); ++blocks)
+    {
+        block.clear();
+        analyzer->process(block);
+    }
+    const auto retained = analyzer->getLearnedProfile();
+    check(analyzer->getLearnResult() == AudioAnalyzer::LearnResult::FailedOverrun
+          && retained.isValid && retained.stereoDb[0] == previous.stereoDb[0],
+          "queue overrun is reported and preserves the previous learned profile");
+    AudioAnalyzerTestAccess::pauseWorker(*analyzer, false);
+}
+
+void weightedTrackLimitsAndSilentBandGuard()
+{
+    std::printf("Weighted Track Match limits and silent-band protection\n");
+    AudioAnalyzer::SpectralProfile learned;
+    learned.isValid = true;
+    learned.hasGroupWeights = true;
+    learned.groupSampleRate = 48000.0f;
+    learned.revision = 1u;
+    ProfileManager::ReferenceProfile reference;
+    for (int band = 0; band < numBands; ++band)
+    {
+        const auto bandIndex = static_cast<size_t>(band);
+        learned.stereoDb[bandIndex] = band == 5 ? -60.5f : -20.0f;
+        const float delta = band % 2 == 0 ? 100.0f : -100.0f;
+        reference.targetStereoDb[bandIndex] = learned.stereoDb[bandIndex] + delta;
+        for (int group = 0; group < AudioAnalyzer::spectralGroupsPerBand; ++group)
+        {
+            const auto index = static_cast<size_t>(band * AudioAnalyzer::spectralGroupsPerBand + group);
+            learned.groupBin[index] = group == 0
+                ? AudioAnalyzer::getBandCenterFrequency(band) * AudioAnalyzer::fftSize / 48000.0f : 0.0f;
+            learned.groupWeight[index] = group == 0 ? 1.0f : 0.0f;
+        }
+    }
+
+    MatchProcessor mp;
+    mp.prepare(48000.0, 512, 2);
+    MatchProcessorTestAccess::stopControlThread(mp);
+    juce::AudioBuffer<float> block(2, 512);
+    for (int step = 0; step < 1000; ++step)
+    {
+        for (int repeat = 0; repeat < 4; ++repeat)
+            mp.process(block, learned, reference, 100.0f, 0.0f, 0.0f, false, 0, false);
+        MatchProcessorTestAccess::controlStep(mp);
+        if (MatchProcessorTestAccess::jointSolverFinished(mp))
+            break;
+    }
+    Bands gains{};
+    MatchProcessorTestAccess::readAppliedGains(mp, gains);
+    const auto maxGain = *std::max_element(gains.begin(), gains.end());
+    const auto minGain = *std::min_element(gains.begin(), gains.end());
+    check(MatchProcessorTestAccess::usesWeightedModel(mp),
+          "synthetic profile exercises the energy-weighted production path");
+    check(maxGain <= 15.0f && minGain >= -15.0f && maxGain > 14.0f && minGain < -14.0f,
+          "weighted solution honors both hard +/-15 dB limits");
+    check(gains[5] <= 0.0f,
+          "weighted solution never boosts the explicitly silent Learn band");
 }
 
 void fillNoise(juce::AudioBuffer<float>& buffer, std::mt19937& rng)
@@ -1461,6 +2107,428 @@ void measuredSignalFollowsTonalFiltersWithoutChangingAudio()
     measured.setTonalMeasurementEnabled(false);
 }
 
+struct ShortTermBandStats
+{
+    float p50 = 0.0f, p90 = 0.0f, p99 = 0.0f;
+};
+
+std::array<ShortTermBandStats, numBands> shortTermStats(const juce::AudioBuffer<float>& audio,
+                                                       double rate, int& accepted)
+{
+    constexpr int order = 12, size = 1 << order, hop = size / 2;
+    juce::dsp::FFT fft(order);
+    juce::dsp::WindowingFunction<float> window(size, juce::dsp::WindowingFunction<float>::hann, false);
+    std::array<int, size / 2> mapping{};
+    std::array<int, numBands> counts{};
+    for (int bin = 1; bin < size / 2; ++bin)
+    {
+        const float frequency = static_cast<float>(bin * rate / size);
+        int best = 0;
+        float distance = std::numeric_limits<float>::max();
+        for (int band = 0; band < numBands; ++band)
+        {
+            const float d = std::abs(std::log2(frequency / AudioAnalyzer::getBandCenterFrequency(band)));
+            if (d < distance) { distance = d; best = band; }
+        }
+        mapping[static_cast<size_t>(bin)] = best;
+        ++counts[static_cast<size_t>(best)];
+    }
+
+    double totalPower = 0.0;
+    for (int i = 0; i < audio.getNumSamples(); ++i)
+    {
+        const double left = audio.getSample(0, i), right = audio.getSample(1, i);
+        totalPower += (left * left + right * right) * 0.5;
+    }
+    const double levelDb = 10.0 * std::log10(std::max(1.0e-20,
+        totalPower / static_cast<double>(audio.getNumSamples())));
+    std::array<std::vector<float>, numBands> values;
+    std::array<float, size * 2> mid{}, side{};
+    accepted = 0;
+    for (int start = 0; start + size <= audio.getNumSamples(); start += hop)
+    {
+        double energy = 0.0;
+        for (int i = 0; i < size; ++i)
+        {
+            const float left = audio.getSample(0, start + i), right = audio.getSample(1, start + i);
+            mid[static_cast<size_t>(i)] = 0.5f * (left + right);
+            side[static_cast<size_t>(i)] = 0.5f * (left - right);
+            energy += 0.5 * (left * left + right * right);
+        }
+        if (energy / size < 3.16e-7)
+            continue;
+        ++accepted;
+        std::fill(mid.begin() + size, mid.end(), 0.0f);
+        std::fill(side.begin() + size, side.end(), 0.0f);
+        window.multiplyWithWindowingTable(mid.data(), size);
+        window.multiplyWithWindowingTable(side.data(), size);
+        fft.performRealOnlyForwardTransform(mid.data(), true);
+        fft.performRealOnlyForwardTransform(side.data(), true);
+        std::array<double, numBands> power{};
+        for (int bin = 1; bin < size / 2; ++bin)
+        {
+            const auto i = static_cast<size_t>(2 * bin);
+            power[static_cast<size_t>(mapping[static_cast<size_t>(bin)])] +=
+                static_cast<double>(mid[i] * mid[i] + mid[i + 1] * mid[i + 1]
+                                    + side[i] * side[i] + side[i + 1] * side[i + 1]);
+        }
+        for (int band = 22; band < numBands; ++band)
+        {
+            const auto i = static_cast<size_t>(band);
+            const double p = power[i] / (static_cast<double>(counts[i]) * size * size);
+            values[i].push_back(static_cast<float>(10.0 * std::log10(std::max(1.0e-20, p)) - levelDb));
+        }
+    }
+    std::array<ShortTermBandStats, numBands> result{};
+    for (int band = 22; band < numBands; ++band)
+    {
+        auto& v = values[static_cast<size_t>(band)];
+        if (v.empty()) continue;
+        std::sort(v.begin(), v.end());
+        const auto percentile = [&](double q)
+        {
+            const double pos = q * static_cast<double>(v.size() - 1);
+            const auto lo = static_cast<size_t>(pos);
+            const auto hi = std::min(lo + 1, v.size() - 1);
+            return static_cast<float>(v[lo] + (v[hi] - v[lo]) * (pos - static_cast<double>(lo)));
+        };
+        result[static_cast<size_t>(band)] = { percentile(0.5), percentile(0.9), percentile(0.99) };
+    }
+    return result;
+}
+
+struct DiagnosticSpectra
+{
+    std::vector<int> mapping;
+    std::vector<double> firstPower, wholePower;
+    int firstFrames = 0, wholeFrames = 0;
+};
+
+DiagnosticSpectra collectDiagnosticSpectra(const juce::AudioBuffer<float>& audio, double rate)
+{
+    constexpr int size = AudioAnalyzer::fftSize, bins = AudioAnalyzer::numBins;
+    juce::dsp::FFT fft(AudioAnalyzer::fftOrder);
+    juce::dsp::WindowingFunction<float> window(size, juce::dsp::WindowingFunction<float>::hann, false);
+    DiagnosticSpectra result;
+    result.mapping.resize(bins);
+    result.firstPower.resize(bins);
+    result.wholePower.resize(bins);
+    std::vector<float> mid(size * 2), side(size * 2);
+    for (int bin = 1; bin < bins; ++bin)
+    {
+        const float frequency = static_cast<float>(bin * rate / size);
+        float distance = std::numeric_limits<float>::max();
+        for (int band = 0; band < numBands; ++band)
+        {
+            const float d = std::abs(std::log2(std::max(1.0f, frequency)
+                / AudioAnalyzer::getBandCenterFrequency(band)));
+            if (d < distance) { distance = d; result.mapping[static_cast<size_t>(bin)] = band; }
+        }
+    }
+    for (int start = 0; start + size <= audio.getNumSamples(); start += AudioAnalyzer::hopSize)
+    {
+        double energy = 0.0;
+        for (int i = 0; i < size; ++i)
+        {
+            const float left = audio.getSample(0, start + i), right = audio.getSample(1, start + i);
+            mid[static_cast<size_t>(i)] = 0.5f * (left + right);
+            side[static_cast<size_t>(i)] = 0.5f * (left - right);
+            energy += static_cast<double>(mid[static_cast<size_t>(i)] * mid[static_cast<size_t>(i)]
+                + side[static_cast<size_t>(i)] * side[static_cast<size_t>(i)]);
+        }
+        if (energy / size < 3.16e-7) continue;
+        const bool first = start + size <= static_cast<int>(rate * 5.0);
+        ++result.wholeFrames;
+        result.firstFrames += first;
+        std::fill(mid.begin() + size, mid.end(), 0.0f);
+        std::fill(side.begin() + size, side.end(), 0.0f);
+        window.multiplyWithWindowingTable(mid.data(), size);
+        window.multiplyWithWindowingTable(side.data(), size);
+        fft.performRealOnlyForwardTransform(mid.data(), true);
+        fft.performRealOnlyForwardTransform(side.data(), true);
+        for (int bin = 1; bin < bins; ++bin)
+        {
+            const auto j = static_cast<size_t>(bin * 2);
+            const double power = static_cast<double>(mid[j] * mid[j] + mid[j + 1] * mid[j + 1]
+                + side[j] * side[j] + side[j + 1] * side[j + 1]);
+            result.wholePower[static_cast<size_t>(bin)] += power;
+            if (first) result.firstPower[static_cast<size_t>(bin)] += power;
+        }
+    }
+    return result;
+}
+
+void compareRealBinWeights(MatchProcessor& model, const Bands& gains,
+                           const DiagnosticSpectra& spectra, const TonalMeasurement::Snapshot& measured)
+{
+    Bands transfer{};
+    for (size_t i = 0; i < transfer.size(); ++i)
+        transfer[i] = measured.outputDb[i] - measured.inputDb[i];
+    std::printf("BINMODEL 32768 Hann frames learn=%d whole=%d (oracle not available to production)\n",
+                spectra.firstFrames, spectra.wholeFrames);
+    check(MatchProcessorTestAccess::compareBinWeightedResponses(
+              model, gains, spectra.firstPower, spectra.wholePower, spectra.mapping, transfer),
+          "real Learn-bin energy predicts measured top-band transfer more accurately than band centers");
+}
+
+void compactSpectrumSyntheticCases()
+{
+    std::printf("Compact energy representation: adversarial spectra and sample rates\n");
+    bool allAccurate = true;
+    for (const double rate : { 40000.0, 44100.0, 48000.0, 88200.0, 96000.0, 192000.0, 384000.0 })
+    {
+        MatchProcessor model;
+        model.prepare(rate, 512, 2);
+        MatchProcessorTestAccess::stopControlOnly(model);
+        std::vector<int> mapping(AudioAnalyzer::numBins);
+        std::array<int, numBands> first{}, last{};
+        first.fill(AudioAnalyzer::numBins);
+        for (int bin = 1; bin < AudioAnalyzer::numBins; ++bin)
+        {
+            const float frequency = static_cast<float>(bin * rate / AudioAnalyzer::fftSize);
+            float distance = std::numeric_limits<float>::max();
+            for (int band = 0; band < numBands; ++band)
+            {
+                const float d = std::abs(std::log2(std::max(1.0f, frequency)
+                    / AudioAnalyzer::getBandCenterFrequency(band)));
+                if (d < distance) { distance = d; mapping[static_cast<size_t>(bin)] = band; }
+            }
+            const auto band = static_cast<size_t>(mapping[static_cast<size_t>(bin)]);
+            first[band] = std::min(first[band], bin);
+            last[band] = bin;
+        }
+        int missingBands = 0;
+        for (int band = 0; band < numBands; ++band)
+            missingBands += first[static_cast<size_t>(band)] > last[static_cast<size_t>(band)];
+        if (missingBands != 0)
+        {
+            std::vector<double> power(AudioAnalyzer::numBins, 1.0);
+            const auto nodes = MatchProcessorTestAccess::makeCompactNodes(power, mapping, compactGroups);
+            std::printf("COMPACT_SYNTH rate=%.0f missing-bands=%d unsupported-fallback=%d\n",
+                        rate, missingBands, nodes.empty());
+            allAccurate = allAccurate && nodes.empty();
+            continue;
+        }
+        float rateMax = 0.0f;
+        int worstBand = 0;
+        std::mt19937 rng(173);
+        for (int spectrum = 0; spectrum < 2; ++spectrum)
+        {
+            std::vector<double> power(AudioAnalyzer::numBins, spectrum == 0 ? 1.0 : 1.0e-12);
+            if (spectrum == 1)
+                for (int band = 0; band < numBands; ++band)
+                    for (int group = 0; group < compactGroups; ++group)
+                    {
+                        const int count = last[static_cast<size_t>(band)] - first[static_cast<size_t>(band)] + 1;
+                        const int lo = first[static_cast<size_t>(band)]
+                            + (group * count + compactGroups - 1) / compactGroups;
+                        const int hi = first[static_cast<size_t>(band)]
+                            + ((group + 1) * count + compactGroups - 1) / compactGroups - 1;
+                        if (lo <= hi && lo < AudioAnalyzer::numBins)
+                        {
+                            power[static_cast<size_t>(lo)] = 1.0;
+                            power[static_cast<size_t>(hi)] = 1.0;
+                        }
+                    }
+            const auto nodes = MatchProcessorTestAccess::makeCompactNodes(power, mapping, compactGroups);
+            if (nodes.empty()) { allAccurate = false; continue; }
+            for (int trial = 0; trial < 5; ++trial)
+            {
+                Bands gains{};
+                for (size_t band = 0; band < gains.size(); ++band)
+                    gains[band] = trial == 0 ? (band % 2 == 0 ? -15.0f : 15.0f)
+                        : static_cast<float>(static_cast<int>(rng() % 301) - 150) / 10.0f;
+                const auto compact = MatchProcessorTestAccess::compactResponse(model, gains, nodes);
+                const auto exact = MatchProcessorTestAccess::exactBinResponse(model, gains, power, mapping);
+                for (size_t band = 0; band < gains.size(); ++band)
+                    if (const float error = std::abs(compact[band] - exact[band]); error > rateMax)
+                    {
+                        rateMax = error;
+                        worstBand = static_cast<int>(band);
+                    }
+            }
+        }
+        std::printf("COMPACT_SYNTH groups=%d rate=%.0f max-abs-approx=%.4f dB band=%d\n",
+                    compactGroups, rate, rateMax, worstBand);
+        allAccurate = allAccurate && rateMax < 0.1f;
+    }
+    check(allAccurate, "compact approximation remains within 0.1 dB for synthetic stress cases");
+}
+
+bool renderWithFixedGains(const juce::AudioBuffer<float>& input, double rate,
+                          const AudioAnalyzer::SpectralProfile& learned,
+                          const ProfileManager::ReferenceProfile& reference, float amount,
+                          const Bands& gains, TonalMeasurement::Snapshot& snapshot)
+{
+    auto mp = std::make_unique<MatchProcessor>();
+    mp->prepare(rate, 512, 2);
+    MatchProcessorTestAccess::stopControlOnly(*mp);
+    juce::AudioBuffer<float> block(2, 512);
+    block.clear();
+    mp->process(block, learned, reference, amount, 0.0f, 0.0f, false, 0, false);
+    MatchProcessorTestAccess::publishBenchmarkTarget(*mp, gains);
+    for (int i = 0; i < 256; ++i)
+    {
+        block.clear();
+        mp->process(block, learned, reference, amount, 0.0f, 0.0f, false, 0, false);
+    }
+    Bands applied{};
+    MatchProcessorTestAccess::readAppliedGains(*mp, applied);
+    for (size_t i = 0; i < gains.size(); ++i)
+        if (std::abs(applied[i] - gains[i]) > 0.001f) return false;
+    mp->setTonalMeasurementEnabled(true);
+    bool captured = true;
+    for (int offset = 0; offset < input.getNumSamples(); offset += 512)
+    {
+        const int count = std::min(512, input.getNumSamples() - offset);
+        block.setSize(2, count, false, false, true);
+        for (int channel = 0; channel < 2; ++channel)
+            block.copyFrom(channel, 0, input, channel, offset, count);
+        mp->process(block, learned, reference, amount, 0.0f, 0.0f, false, 0, false);
+        if (((offset / 512) % 8 == 7) || offset + count == input.getNumSamples())
+        {
+            const double expected = static_cast<double>((offset + count) / 256 * 256) / rate;
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (std::chrono::steady_clock::now() < deadline)
+            {
+                mp->copyTonalMeasurement(snapshot);
+                if (snapshot.elapsedSeconds + 1.0e-8 >= expected) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (snapshot.elapsedSeconds + 1.0e-8 < expected || snapshot.interrupted)
+            {
+                captured = false;
+                break;
+            }
+        }
+    }
+    mp->setTonalMeasurementEnabled(false);
+    return captured && snapshot.ready && !snapshot.interrupted;
+}
+
+void compactExperiment(MatchProcessor& model, const juce::AudioBuffer<float>& input, double rate,
+                       const AudioAnalyzer::SpectralProfile& firstLearn,
+                       const AudioAnalyzer::SpectralProfile& wholeLearn,
+                       const ProfileManager::ReferenceProfile& reference,
+                       const DiagnosticSpectra& spectra)
+{
+    for (int source = 0; source < 2; ++source)
+    {
+        const auto& learn = source == 0 ? firstLearn : wholeLearn;
+        const auto& weights = source == 0 ? spectra.firstPower : spectra.wholePower;
+        const auto nodes = MatchProcessorTestAccess::makeCompactNodes(weights, spectra.mapping, compactGroups);
+        check(!nodes.empty(), "compact spectrum has usable nodes for every band");
+        if (nodes.empty()) return;
+        for (int amountIndex = 0; amountIndex < 3; ++amountIndex)
+        {
+            const float amount = 50.0f + 25.0f * amountIndex;
+            Bands target{};
+            float mean = 0.0f;
+            for (size_t i = 0; i < target.size(); ++i)
+            {
+                target[i] = reference.targetStereoDb[i] - learn.stereoDb[i];
+                mean += target[i];
+            }
+            mean /= numBands;
+            for (auto& value : target) value = (value - mean) * amount * 0.01f;
+            double p99Ms = 0.0;
+            int sweeps = 0;
+#if JUCE_WINDOWS
+            FILETIME creation{}, exit{}, kernelBefore{}, userBefore{}, kernelAfter{}, userAfter{};
+            const bool haveCpuStart = GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernelBefore, &userBefore) != 0;
+#endif
+            const auto gains = MatchProcessorTestAccess::solveCompact(model, target, learn.stereoDb,
+                                                                       nodes, p99Ms, sweeps);
+#if JUCE_WINDOWS
+            const bool haveCpuEnd = GetThreadTimes(GetCurrentThread(), &creation, &exit, &kernelAfter, &userAfter) != 0;
+            const auto timeValue = [](FILETIME t) { return (static_cast<uint64_t>(t.dwHighDateTime) << 32)
+                                                        | static_cast<uint64_t>(t.dwLowDateTime); };
+            const double cpuMs = haveCpuStart && haveCpuEnd
+                ? (timeValue(kernelAfter) - timeValue(kernelBefore) + timeValue(userAfter) - timeValue(userBefore)) * 0.0001
+                : -1.0;
+#else
+            const double cpuMs = -1.0;
+#endif
+            const auto approx = MatchProcessorTestAccess::compactResponse(model, gains, nodes);
+            const auto exact = MatchProcessorTestAccess::exactBinResponse(model, gains, weights, spectra.mapping);
+            float approximationMax = 0.0f;
+            double approximationSq = 0.0, roughSq = 0.0;
+            float roughMax = 0.0f, maxGain = 0.0f;
+            for (size_t i = 0; i < gains.size(); ++i)
+            {
+                const float delta = approx[i] - exact[i];
+                approximationMax = std::max(approximationMax, std::abs(delta));
+                approximationSq += delta * delta;
+                maxGain = std::max(maxGain, std::abs(gains[i]));
+                if (i > 0)
+                {
+                    const float difference = gains[i] - gains[i - 1];
+                    roughSq += difference * difference;
+                    roughMax = std::max(roughMax, std::abs(difference));
+                }
+            }
+            TonalMeasurement::Snapshot output;
+            const bool captured = renderWithFixedGains(input, rate, learn, reference, amount, gains, output);
+            check(captured, "compact test-only solver renders the real WAV without measurement gaps");
+            if (!captured) continue;
+            double fullSq = 0.0, topSq = 0.0;
+            float fullMax = 0.0f, topMax = 0.0f;
+            for (size_t i = 0; i < gains.size(); ++i)
+            {
+                const float error = output.outputDb[i] - output.referenceDb[i];
+                fullSq += error * error;
+                fullMax = std::max(fullMax, std::abs(error));
+                if (i >= 22) { topSq += error * error; topMax = std::max(topMax, std::abs(error)); }
+            }
+            std::printf("COMPACT %s %.0f%% nodes=%zu sweeps=%d p99-wall-ms=%.3f thread-cpu-ms=%.3f exact-rms/max=%.4f/%.4f "
+                        "OUT-REF full=%.3f/%.3f top=%.3f/%.3f rough=%.3f/%.3f maxgain=%.3f\n",
+                        source == 0 ? "first5" : "whole14", amount, nodes.size(), sweeps, p99Ms, cpuMs,
+                        std::sqrt(approximationSq / numBands), approximationMax,
+                        std::sqrt(fullSq / numBands), fullMax, std::sqrt(topSq / 10.0), topMax,
+                        std::sqrt(roughSq / (numBands - 1)), roughMax, maxGain);
+            check(sweeps < 1000 && approximationMax < 0.1f,
+                  "compact test-only solver converges and approximates exact bin integration within 0.1 dB");
+            const auto baseline = runOfflineController(learn, reference, amount, false, false);
+            TonalMeasurement::Snapshot baselineOutput;
+            const bool baselineCaptured = baseline.stable
+                && renderWithFixedGains(input, rate, learn, reference, amount, baseline.gains, baselineOutput);
+            check(baselineCaptured, "baseline production controller renders real WAV with the same Learn profile");
+            if (baselineCaptured)
+            {
+                double baselineFull = 0.0, baselineTop = 0.0, baselineRough = 0.0;
+                float baselineFullMax = 0.0f, baselineTopMax = 0.0f, baselineRoughMax = 0.0f;
+                for (size_t i = 0; i < baseline.gains.size(); ++i)
+                {
+                    const float error = baselineOutput.outputDb[i] - baselineOutput.referenceDb[i];
+                    baselineFull += error * error;
+                    baselineFullMax = std::max(baselineFullMax, std::abs(error));
+                    if (i >= 22) { baselineTop += error * error; baselineTopMax = std::max(baselineTopMax, std::abs(error)); }
+                    if (i > 0)
+                    {
+                        const float difference = baseline.gains[i] - baseline.gains[i - 1];
+                        baselineRough += difference * difference;
+                        baselineRoughMax = std::max(baselineRoughMax, std::abs(difference));
+                    }
+                }
+                std::printf("COMPACT_BASE %s %.0f%% OUT-REF full=%.3f/%.3f top=%.3f/%.3f rough=%.3f/%.3f\n",
+                            source == 0 ? "first5" : "whole14", amount, std::sqrt(baselineFull / numBands),
+                            baselineFullMax, std::sqrt(baselineTop / 10.0), baselineTopMax,
+                            std::sqrt(baselineRough / (numBands - 1)), baselineRoughMax);
+                if (amountIndex == 2)
+                    for (int band = 27; band < numBands; ++band)
+                    {
+                        const auto i = static_cast<size_t>(band);
+                        std::printf("COMPACT_BAND %s %.0f base=%+.3f compact=%+.3f\n",
+                                    source == 0 ? "first5" : "whole14",
+                                    AudioAnalyzer::getBandCenterFrequency(band),
+                                    baselineOutput.outputDb[i] - baselineOutput.referenceDb[i],
+                                    output.outputDb[i] - output.referenceDb[i]);
+                    }
+            }
+        }
+    }
+}
+
 void compareRealWavControllers()
 {
     const char* sourcePath = std::getenv("BALANCER_TRACK_WAV");
@@ -1517,9 +2585,18 @@ void compareRealWavControllers()
         for (int channel = 0; channel < 2; ++channel)
             learnBlock.copyFrom(channel, 0, decoded, channel, offset, 512);
         analyzer->process(learnBlock);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto learnDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (analyzer->isLearning() && std::chrono::steady_clock::now() < learnDeadline)
+    {
+        analyzer->process(learnBlock);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     const auto learned = analyzer->getLearnedProfile();
     check(learned.isValid, "five-second Learn succeeds on the real source WAV");
+    check(learned.hasGroupWeights && std::abs(learned.groupSampleRate - static_cast<float>(rate)) < 0.1f,
+          "five-second Learn publishes sample-rate-qualified spectral group weights");
     if (!learned.isValid)
         return;
     ProfileManager::ReferenceProfile reference;
@@ -1564,6 +2641,12 @@ void compareRealWavControllers()
         double correctionProjection = 0.0, transferRms = 0.0;
     };
     std::array<RealResult, 6> results{};
+    std::vector<double> weightedAudioBlockUs;
+    std::vector<double> weightedControlTickUs;
+    const bool topDiagnostic = std::getenv("BALANCER_TOP_DIAG") != nullptr;
+    juce::AudioBuffer<float> diagnosticOutput;
+    if (topDiagnostic)
+        diagnosticOutput.setSize(2, total);
     const float weakThreshold = *std::max_element(learned.stereoDb.begin(), learned.stereoDb.end()) - 30.0f;
     std::printf("  weak-band reporting: Learn shape <= %.2f dB (30 dB below strongest); "
                 "no-boost guard: Learn shape <= -60 dB (relative, not dBFS)\n", weakThreshold);
@@ -1587,8 +2670,12 @@ void compareRealWavControllers()
                     buffer.clear();
                     mp->process(buffer, learned, reference, amount, 0.0f, 0.0f, false, 0, false);
                 }
+                const auto controlStart = std::chrono::steady_clock::now();
                 if (mode == 0) MatchProcessorTestAccess::legacyControlStep(*mp);
                 else MatchProcessorTestAccess::controlStep(*mp);
+                if (mode == 1)
+                    weightedControlTickUs.push_back(std::chrono::duration<double, std::micro>(
+                        std::chrono::steady_clock::now() - controlStart).count());
                 Bands gains{};
                 MatchProcessorTestAccess::readAppliedGains(*mp, gains);
                 float movement = 0.0f;
@@ -1604,6 +2691,16 @@ void compareRealWavControllers()
                 check(false, "real WAV controller converges before capture");
                 continue;
             }
+            if (mode == 1)
+            {
+                const auto nodes = MatchProcessorTestAccess::weightedNodeCount(*mp);
+                std::printf("  weighted production path: %s, %zu active Learn-bin groups, "
+                            "2 filter bands/control tick, converged in %d ticks\n",
+                            MatchProcessorTestAccess::usesWeightedModel(*mp) ? "enabled" : "fallback",
+                            nodes, warmSteps);
+                check(MatchProcessorTestAccess::usesWeightedModel(*mp) && nodes > 0,
+                      "real five-second Learn activates the weighted production response model");
+            }
             Bands previousTarget{};
             for (int band = 0; band < numBands; ++band)
                 previousTarget[static_cast<size_t>(band)] = MatchProcessorTestAccess::targetGain(*mp, band);
@@ -1617,11 +2714,22 @@ void compareRealWavControllers()
                 buffer.setSize(2, count, false, false, true);
                 for (int channel = 0; channel < 2; ++channel)
                     buffer.copyFrom(channel, 0, decoded, channel, offset, count);
+                const auto audioStart = std::chrono::steady_clock::now();
                 mp->process(buffer, learned, reference, amount, 0.0f, 0.0f, false, 0, false);
+                if (mode == 1)
+                    weightedAudioBlockUs.push_back(std::chrono::duration<double, std::micro>(
+                        std::chrono::steady_clock::now() - audioStart).count());
+                if (topDiagnostic && mode == 1 && amountIndex == 2)
+                    for (int channel = 0; channel < 2; ++channel)
+                        diagnosticOutput.copyFrom(channel, offset, buffer, channel, 0, count);
                 if ((offset / 512) % 4 == 3)
                 {
+                    const auto controlStart = std::chrono::steady_clock::now();
                     if (mode == 0) MatchProcessorTestAccess::legacyControlStep(*mp);
                     else MatchProcessorTestAccess::controlStep(*mp);
+                    if (mode == 1)
+                        weightedControlTickUs.push_back(std::chrono::duration<double, std::micro>(
+                            std::chrono::steady_clock::now() - controlStart).count());
                     ++controlCalls;
                     Bands gains{};
                     MatchProcessorTestAccess::readAppliedGains(*mp, gains);
@@ -1711,6 +2819,205 @@ void compareRealWavControllers()
             std::printf("  (* = no-boost guard)\n");
         }
     }
+    if (!weightedAudioBlockUs.empty() && !weightedControlTickUs.empty())
+    {
+        std::sort(weightedAudioBlockUs.begin(), weightedAudioBlockUs.end());
+        std::sort(weightedControlTickUs.begin(), weightedControlTickUs.end());
+        const auto percentile = [](const std::vector<double>& values, double p)
+        {
+            return values[static_cast<size_t>(p * static_cast<double>(values.size() - 1))];
+        };
+        const double blockBudgetUs = 512.0 * 1000000.0 / rate;
+        const double audioMean = std::accumulate(weightedAudioBlockUs.begin(), weightedAudioBlockUs.end(), 0.0)
+            / static_cast<double>(weightedAudioBlockUs.size());
+        const double controlTotalMs = std::accumulate(weightedControlTickUs.begin(), weightedControlTickUs.end(), 0.0) / 1000.0;
+        std::printf("  weighted real-WAV benchmark: audio process mean/p99=%.2f/%.2f us "
+                    "(%.2f/%.2f%% of %.1f us block), control tick p99=%.2f us, "
+                    "cumulative control CPU=%.2f ms; nAudio=%zu nControl=%zu\n",
+                    audioMean, percentile(weightedAudioBlockUs, 0.99),
+                    audioMean * 100.0 / blockBudgetUs,
+                    percentile(weightedAudioBlockUs, 0.99) * 100.0 / blockBudgetUs,
+                    blockBudgetUs, percentile(weightedControlTickUs, 0.99), controlTotalMs,
+                    weightedAudioBlockUs.size(), weightedControlTickUs.size());
+    }
+    if (topDiagnostic && results[5].ok)
+    {
+        const auto& base = results[5];
+        auto laterAnalyzer = std::make_unique<AudioAnalyzer>();
+        laterAnalyzer->prepare(rate, 512, 2);
+        laterAnalyzer->startLearn();
+        const int laterStart = static_cast<int>(rate * 5.0);
+        for (int offset = laterStart; offset + 512 <= total && !laterAnalyzer->hasLearnedProfile(); offset += 512)
+        {
+            for (int channel = 0; channel < 2; ++channel)
+                learnBlock.copyFrom(channel, 0, decoded, channel, offset, 512);
+            laterAnalyzer->process(learnBlock);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const auto laterLearnDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (laterAnalyzer->isLearning() && std::chrono::steady_clock::now() < laterLearnDeadline)
+        {
+            laterAnalyzer->process(learnBlock);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const auto laterLearned = laterAnalyzer->getLearnedProfile();
+        check(laterLearned.isValid, "next five seconds provide a valid separate Learn profile");
+        MatchProcessor model;
+        model.prepare(rate, 512, 2);
+        MatchProcessorTestAccess::stopControlOnly(model);
+        juce::AudioBuffer<float> benchmarkBlock(2, 512);
+        benchmarkBlock.clear();
+        model.process(benchmarkBlock, learned, reference, 100.0f, 0.0f, 0.0f, false, 0, false);
+        double sweepTotalMs = 0.0, sweepMaxMs = 0.0;
+        int sweepCount = 0;
+        do
+        {
+            const auto begin = std::chrono::steady_clock::now();
+            MatchProcessorTestAccess::controlStep(model);
+            const double elapsed = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - begin).count();
+            sweepTotalMs += elapsed;
+            sweepMaxMs = std::max(sweepMaxMs, elapsed);
+            ++sweepCount;
+        } while (!MatchProcessorTestAccess::jointSolverFinished(model) && sweepCount < 1000);
+        std::printf("BINMODEL weighted-production ticks=%d mean-wall-ms=%.4f max-wall-ms=%.4f\n",
+                    sweepCount, sweepTotalMs / sweepCount, sweepMaxMs);
+        Bands target{}, raw{}, response{}, altRaw{}, altResponse{};
+        float targetMean = 0.0f, learnedMean = 0.0f, laterMean = 0.0f, wholeMean = 0.0f, referenceMean = 0.0f;
+        for (size_t i = 0; i < target.size(); ++i)
+        {
+            target[i] = reference.targetStereoDb[i] - learned.stereoDb[i];
+            targetMean += target[i];
+            learnedMean += learned.stereoDb[i];
+            laterMean += laterLearned.stereoDb[i];
+            wholeMean += profiles.tracks[0].stereoDb[i];
+            referenceMean += reference.targetStereoDb[i];
+        }
+        targetMean /= numBands;
+        learnedMean /= numBands;
+        laterMean /= numBands;
+        wholeMean /= numBands;
+        referenceMean /= numBands;
+        for (auto& value : target) value -= targetMean;
+        MatchProcessorTestAccess::response(model, base.gains, raw, response);
+        const Bands checkGains = MatchProcessorTestAccess::jointSolverGains(model);
+        const Bands altGains = MatchProcessorTestAccess::solveWithHighPenalty(model, target, learned.stereoDb, 0.03f);
+        MatchProcessorTestAccess::response(model, altGains, altRaw, altResponse);
+        float solverDifference = 0.0f, maxGain = 0.0f;
+        int silentBands = 0, limits = 0;
+        for (size_t i = 0; i < target.size(); ++i)
+        {
+            solverDifference = std::max(solverDifference, std::abs(checkGains[i] - base.gains[i]));
+            maxGain = std::max(maxGain, std::abs(base.gains[i]));
+            silentBands += learned.stereoDb[i] <= -60.0f;
+            limits += std::abs(base.gains[i]) >= 14.999f;
+        }
+        std::printf("TOPDIAG production-model max-gain-diff=%.4f max-gain=%.4f bound-count=%d no-boost-bands=%d\n",
+                    solverDifference, maxGain, limits, silentBands);
+        check(solverDifference < 0.001f, "weighted production solver converges deterministically for the same real profile");
+        float excludedMean = 0.0f;
+        for (size_t i = 0; i < 30; ++i)
+            excludedMean += reference.targetStereoDb[i] - learned.stereoDb[i];
+        excludedMean /= 30.0f;
+        std::printf("TOPDIAG target means all=%.4f excluding-last-two=%.4f delta-target=%+.4f\n",
+                    targetMean, excludedMean, targetMean - excludedMean);
+        float responseMean = 0.0f;
+        for (const auto value : raw) responseMean += value;
+        responseMean /= numBands;
+        for (const float frequency : { 14558.0f, 16000.0f, 18000.0f, 20000.0f, 22000.0f, 23500.0f })
+            std::printf("TOPCURVE %.0f %+.3f\n", frequency,
+                        MatchProcessorTestAccess::rawResponseAt(model, base.gains, frequency) - responseMean);
+        const auto spectra = collectDiagnosticSpectra(decoded, rate);
+        compareRealBinWeights(model, base.gains, spectra, base.measured);
+        AudioAnalyzer::SpectralProfile wholeLearn;
+        wholeLearn.stereoDb = profiles.tracks[0].stereoDb;
+        wholeLearn.widthDb = profiles.tracks[0].widthDb;
+        wholeLearn.isValid = true;
+        compactExperiment(model, decoded, rate, learned, wholeLearn, reference, spectra);
+
+        auto alt = std::make_unique<MatchProcessor>();
+        alt->prepare(rate, 512, 2);
+        MatchProcessorTestAccess::stopControlOnly(*alt);
+        juce::AudioBuffer<float> block(2, 512);
+        block.clear();
+        alt->process(block, learned, reference, 100.0f, 0.0f, 0.0f, false, 0, false);
+        MatchProcessorTestAccess::publishBenchmarkTarget(*alt, altGains);
+        for (int i = 0; i < 256; ++i)
+        {
+            block.clear();
+            alt->process(block, learned, reference, 100.0f, 0.0f, 0.0f, false, 0, false);
+        }
+        Bands appliedAlt{};
+        MatchProcessorTestAccess::readAppliedGains(*alt, appliedAlt);
+        float altDifference = 0.0f;
+        for (size_t i = 0; i < target.size(); ++i)
+            altDifference = std::max(altDifference, std::abs(appliedAlt[i] - altGains[i]));
+        check(altDifference < 0.001f, "weaker-penalty render uses settled alternate gains");
+        alt->setTonalMeasurementEnabled(true);
+        TonalMeasurement::Snapshot altMeasured;
+        bool altCaptured = true;
+        for (int offset = 0; offset < total; offset += 512)
+        {
+            const int count = std::min(512, total - offset);
+            block.setSize(2, count, false, false, true);
+            for (int channel = 0; channel < 2; ++channel)
+                block.copyFrom(channel, 0, decoded, channel, offset, count);
+            alt->process(block, learned, reference, 100.0f, 0.0f, 0.0f, false, 0, false);
+            if (((offset / 512) % 8 == 7) || offset + count == total)
+            {
+                const double expected = static_cast<double>((offset + count) / 256 * 256) / rate;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (std::chrono::steady_clock::now() < deadline)
+                {
+                    alt->copyTonalMeasurement(altMeasured);
+                    if (altMeasured.elapsedSeconds + 1.0e-8 >= expected) break;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                if (altMeasured.elapsedSeconds + 1.0e-8 < expected || altMeasured.interrupted)
+                {
+                    altCaptured = false;
+                    break;
+                }
+            }
+        }
+        alt->setTonalMeasurementEnabled(false);
+        check(altCaptured && altMeasured.ready && !altMeasured.interrupted,
+              "weaker-penalty real audio measurement is complete");
+
+        juce::AudioBuffer<float> referenceAudio(2, static_cast<int>(refReader->lengthInSamples));
+        const bool refRead = refReader->numChannels == 2 && refReader->sampleRate == rate
+            && refReader->lengthInSamples <= std::numeric_limits<int>::max()
+            && refReader->read(&referenceAudio, 0, referenceAudio.getNumSamples(), 0, true, true);
+        check(refRead, "reference decoded at source rate for short-time comparison");
+        int sourceFrames = 0, outFrames = 0, refFrames = 0;
+        const auto sourceStats = shortTermStats(decoded, rate, sourceFrames);
+        const auto outStats = shortTermStats(diagnosticOutput, rate, outFrames);
+        const auto refStats = refRead ? shortTermStats(referenceAudio, rate, refFrames)
+                                      : std::array<ShortTermBandStats, numBands>{};
+        std::printf("TOPDIAG short-window 4096 Hann hop=2048, gate=-65 dBFS, levels relative to whole-file broadband RMS; frames source=%d out=%d ref=%d\n",
+                    sourceFrames, outFrames, refFrames);
+        std::printf("TOPDIAG columns Hz OUT-REF ALT-OUT-REF learn-minus-whole model-err alt-model-err model-transfer-gap REF gain learn-minus-next5\n");
+        for (int band = 22; band < numBands; ++band)
+        {
+            const auto i = static_cast<size_t>(band);
+            const float transfer = base.measured.outputDb[i] - base.measured.inputDb[i];
+            std::printf("TOPBAND %.0f %+.3f %+.3f %+.3f %+.3f %+.3f %+.3f %+.3f %+.3f %+.3f\n",
+                        AudioAnalyzer::getBandCenterFrequency(band),
+                        base.measured.outputDb[i] - base.measured.referenceDb[i],
+                        altMeasured.outputDb[i] - altMeasured.referenceDb[i],
+                        (learned.stereoDb[i] - learnedMean) - (profiles.tracks[0].stereoDb[i] - wholeMean),
+                        response[i] - target[i], altResponse[i] - target[i], transfer - response[i],
+                        reference.targetStereoDb[i] - referenceMean, base.gains[i],
+                        (learned.stereoDb[i] - learnedMean) - (laterLearned.stereoDb[i] - laterMean));
+            const auto& s = sourceStats[i];
+            const auto& o = outStats[i];
+            const auto& r = refStats[i];
+            std::printf("TOPDYNAMIC %.0f SRC %.2f %.2f %.2f OUT %.2f %.2f %.2f REF %.2f %.2f %.2f\n",
+                        AudioAnalyzer::getBandCenterFrequency(band),
+                        s.p50, s.p90, s.p99, o.p50, o.p90, o.p99, r.p50, r.p90, r.p99);
+        }
+    }
+
     bool sameInput = results[0].ok;
     for (size_t run = 1; run < results.size(); ++run)
     {
@@ -1968,6 +3275,191 @@ bool captureAudioRegression(const char* path)
     }
     return output.good();
 }
+
+template <typename Analyzer, typename ToCurrentProfile>
+void benchmarkLearnCallbacks(const char* label, int blockSize, ToCurrentProfile toCurrentProfile)
+{
+    constexpr double sampleRate = 48000.0;
+    constexpr int learnSamples = static_cast<int>(sampleRate * 5.0);
+    constexpr double pi = 3.14159265358979323846;
+
+    auto analyzer = std::make_unique<Analyzer>();
+    analyzer->prepare(sampleRate, blockSize, 2);
+    analyzer->startLearn();
+
+    auto match = std::make_unique<MatchProcessor>();
+    match->prepare(sampleRate, blockSize, 2);
+    auto gain = std::make_unique<GainProcessor>();
+    gain->prepare(sampleRate, blockSize, 2);
+    auto profiles = std::make_unique<ProfileManager>();
+    const auto& reference = profiles->getProfile(false, 0);
+    juce::AudioBuffer<float> buffer(2, blockSize);
+#if JUCE_WINDOWS
+    const auto toWindowsThreadId = [](juce::Thread::ThreadID id)
+    {
+        return static_cast<DWORD>(reinterpret_cast<uintptr_t>(id));
+    };
+    HANDLE analysisThread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE,
+        toWindowsThreadId(AudioAnalyzerTestAccess::workerThreadId(*analyzer)));
+    HANDLE controlThread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE,
+        toWindowsThreadId(MatchProcessorTestAccess::controlThreadId(*match)));
+    const double analysisCpuStart = threadCpuSeconds(analysisThread);
+    const double controlCpuStart = threadCpuSeconds(controlThread);
+#endif
+    const auto benchmarkStart = std::chrono::steady_clock::now();
+
+    std::vector<double> allUs;
+    std::vector<double> frameUs;
+    std::vector<double> completionUs;
+    std::vector<double> publicationUs;
+    std::vector<double> postLearnUs;
+    const auto expectedBlocks = static_cast<size_t>(learnSamples / blockSize + 16);
+    allUs.reserve(expectedBlocks);
+    frameUs.reserve(expectedBlocks / 20);
+    completionUs.reserve(1);
+    publicationUs.reserve(1);
+    postLearnUs.reserve(16);
+    int overruns = 0;
+    int frameOverruns = 0;
+    int completionOverruns = 0;
+    int publicationOverruns = 0;
+    double previousLast = 0.0;
+    double previousDelta = 0.0;
+    double maxBoundaryKink = 0.0;
+    double maxPostLearnUs = 0.0;
+    int postLearnBlocks = 0;
+
+    const int totalBlocks = learnSamples / blockSize + 16;
+    for (int block = 0; block < totalBlocks; ++block)
+    {
+        const int firstSample = block * blockSize;
+        for (int i = 0; i < blockSize; ++i)
+        {
+            const double t = static_cast<double>(firstSample + i) / sampleRate;
+            const float left = 0.06f * static_cast<float>(std::sin(2.0 * pi * 110.0 * t)
+                + 0.45 * std::sin(2.0 * pi * 997.0 * t)
+                + 0.25 * std::sin(2.0 * pi * 6301.0 * t));
+            const float right = 0.06f * static_cast<float>(std::sin(2.0 * pi * 110.0 * t + 0.2)
+                + 0.45 * std::sin(2.0 * pi * 997.0 * t + 0.4)
+                + 0.25 * std::sin(2.0 * pi * 6301.0 * t + 0.7));
+            buffer.setSample(0, i, left);
+            buffer.setSample(1, i, right);
+        }
+
+        const int samplesBefore = block * blockSize;
+        const bool finishedBefore = !analyzer->isLearning();
+        const bool profileReadyBefore = analyzer->hasLearnedProfile();
+        const bool completesHere = !finishedBefore && samplesBefore + blockSize >= learnSamples;
+        const bool hasFftWindowHere = samplesBefore + blockSize >= Analyzer::fftSize
+            && (samplesBefore + blockSize - Analyzer::fftSize) % Analyzer::hopSize == 0;
+
+        const auto started = std::chrono::steady_clock::now();
+        gain->captureInput(buffer);
+        analyzer->process(buffer);
+        const auto learned = toCurrentProfile(*analyzer);
+        match->process(buffer, learned, reference, 100.0f, 50.0f, 0.0f, false, 0, analyzer->isLearning());
+        gain->process(buffer, 0.0f, false, false);
+        const auto ended = std::chrono::steady_clock::now();
+        const double elapsedUs = std::chrono::duration<double, std::micro>(ended - started).count();
+        const double deadlineUs = static_cast<double>(blockSize) * 1.0e6 / sampleRate;
+        const bool overDeadline = elapsedUs > deadlineUs;
+        const bool publishesProfileHere = !profileReadyBefore && analyzer->hasLearnedProfile();
+
+        allUs.push_back(elapsedUs);
+        overruns += overDeadline ? 1 : 0;
+        if (hasFftWindowHere)
+        {
+            frameUs.push_back(elapsedUs);
+            frameOverruns += overDeadline ? 1 : 0;
+        }
+        if (completesHere)
+        {
+            completionUs.push_back(elapsedUs);
+            completionOverruns += overDeadline ? 1 : 0;
+        }
+        if (publishesProfileHere)
+        {
+            publicationUs.push_back(elapsedUs);
+            publicationOverruns += overDeadline ? 1 : 0;
+        }
+        if (finishedBefore)
+        {
+            postLearnUs.push_back(elapsedUs);
+            maxPostLearnUs = juce::jmax(maxPostLearnUs, elapsedUs);
+            ++postLearnBlocks;
+        }
+
+        if (block > 0)
+        {
+            const double currentFirst = buffer.getSample(0, 0);
+            const double currentDelta = currentFirst - previousLast;
+            maxBoundaryKink = juce::jmax(maxBoundaryKink, std::abs(currentDelta - previousDelta));
+            previousDelta = currentDelta;
+        }
+        previousLast = buffer.getSample(0, blockSize - 1);
+        std::this_thread::sleep_for(std::chrono::duration<double>(
+            static_cast<double>(blockSize) / sampleRate));
+    }
+
+    const auto percentile = [](std::vector<double> values, double p)
+    {
+        if (values.empty())
+            return 0.0;
+        std::sort(values.begin(), values.end());
+        const auto index = static_cast<size_t>(std::min<double>(values.size() - 1, std::floor(p * values.size())));
+        return values[index];
+    };
+    const double deadlineUs = static_cast<double>(blockSize) * 1.0e6 / sampleRate;
+    const double maxUs = allUs.empty() ? 0.0 : *std::max_element(allUs.begin(), allUs.end());
+    const double frameMaxUs = frameUs.empty() ? 0.0 : *std::max_element(frameUs.begin(), frameUs.end());
+    const double completionMaxUs = completionUs.empty() ? 0.0 : *std::max_element(completionUs.begin(), completionUs.end());
+    const double publicationMaxUs = publicationUs.empty() ? 0.0 : *std::max_element(publicationUs.begin(), publicationUs.end());
+    std::printf("LEARN_BENCH %s block=%d deadline=%.1fus callbacks=%zu p99=%.1fus max=%.1fus overruns=%d frames=%zu frameMax=%.1fus frameOverruns=%d captureFinalMax=%.1fus captureFinalOverruns=%d publishMax=%.1fus publishOverruns=%d postMax=%.1fus postBlocks=%d boundaryKink=%.6f\n",
+        label, blockSize, deadlineUs, allUs.size(), percentile(allUs, 0.99), maxUs, overruns,
+        frameUs.size(), frameMaxUs, frameOverruns, completionMaxUs, completionOverruns,
+        publicationMaxUs, publicationOverruns, maxPostLearnUs, postLearnBlocks, maxBoundaryKink);
+#if JUCE_WINDOWS
+    const double benchmarkSeconds = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - benchmarkStart).count();
+    const double analysisCpuEnd = threadCpuSeconds(analysisThread);
+    const double controlCpuEnd = threadCpuSeconds(controlThread);
+    if (analysisCpuStart >= 0.0 && analysisCpuEnd >= 0.0 && controlCpuStart >= 0.0 && controlCpuEnd >= 0.0)
+        std::printf("LEARN_WORKER_CPU block=%d analysis=%.3f ms/s control=%.3f ms/s over %.3f s\n",
+            blockSize, (analysisCpuEnd - analysisCpuStart) * 1000.0 / benchmarkSeconds,
+            (controlCpuEnd - controlCpuStart) * 1000.0 / benchmarkSeconds, benchmarkSeconds);
+    else
+        std::printf("LEARN_WORKER_CPU block=%d unavailable\n", blockSize);
+    if (analysisThread != nullptr) CloseHandle(analysisThread);
+    if (controlThread != nullptr) CloseHandle(controlThread);
+#endif
+}
+
+int learnCallbackBenchmark()
+{
+    const auto toCurrentProfile = [](const auto& analyzer)
+    {
+        const auto source = analyzer.getLearnedProfile();
+        AudioAnalyzer::SpectralProfile result;
+        result.stereoDb = source.stereoDb;
+        result.widthDb = source.widthDb;
+        result.isValid = source.isValid;
+        if constexpr (std::is_same_v<std::decay_t<decltype(analyzer)>, AudioAnalyzer>)
+        {
+            result.groupBin = source.groupBin;
+            result.groupWeight = source.groupWeight;
+            result.groupSampleRate = source.groupSampleRate;
+            result.hasGroupWeights = source.hasGroupWeights;
+            result.revision = source.revision;
+        }
+        return result;
+    };
+
+    for (const int blockSize : { 64, 128 })
+    {
+        benchmarkLearnCallbacks<AudioAnalyzer>("weighted-worker", blockSize, toCurrentProfile);
+    }
+    return 0;
+}
 } // namespace
 
 int main()
@@ -1975,8 +3467,22 @@ int main()
     juce::ScopedJuceInitialiser_GUI juceInitialiser;
     if (const char* path = std::getenv("BALANCER_CAPTURE_AUDIO"))
         return captureAudioRegression(path) ? 0 : 1;
+    if (std::getenv("BALANCER_LEARN_CALLBACK_BENCHMARK") != nullptr)
+        return learnCallbackBenchmark();
     if (std::getenv("BALANCER_REALTIME_BENCHMARK") != nullptr)
         return realtimeBenchmark();
+    compactSpectrumSyntheticCases();
+    weightedProfileStateRoundTripAndRestorePublication();
+    learnWorkerPublishesWeightedProfile();
+    learnWorkerReportsQueueOverrun();
+    weightedTrackLimitsAndSilentBandGuard();
+    if (std::getenv("BALANCER_PROFILE_STATE_ONLY") != nullptr)
+    {
+        std::printf("%s (%d failures)\n", failures == 0 ? "ALL PASS" : "FAILURES", failures);
+        return failures == 0 ? 0 : 1;
+    }
+    if (std::getenv("BALANCER_COMPACT_STRESS_ONLY") != nullptr)
+        return failures == 0 ? 0 : 1;
     snapshotConsistencyUnderConcurrentUpdates();
     protectedBandDriftIsReported();
     blockingBandIsRecorded();

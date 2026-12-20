@@ -527,11 +527,14 @@ void BalancerAudioProcessorEditor::timerCallback()
 		learnButton.getProperties().set("isLearning", true);
 		repaint(learnButton.getBounds());
 	}
-	else if (learnResult == AudioAnalyzer::LearnResult::FailedNoSignal)
+	else if (learnResult == AudioAnalyzer::LearnResult::FailedNoSignal
+		|| learnResult == AudioAnalyzer::LearnResult::FailedOverrun)
 	{
-		if (learnState != LearnState::Failed)
+		const auto failureState = learnResult == AudioAnalyzer::LearnResult::FailedOverrun
+			? LearnState::FailedOverrun : LearnState::Failed;
+		if (learnState != failureState)
 		{
-			learnState = LearnState::Failed;
+			learnState = failureState;
 			learnFailureTicks = 90; // Visa felmeddelandet i cirka tre sekunder.
 			learnProgress = 0.0f;
 			learnButton.getProperties().set("isLearning", false);
@@ -942,11 +945,17 @@ void BalancerAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
 			mainTxt = "NO USABLE SIGNAL";
 			subTxt = "PLAY AUDIO / CHECK INPUT LEVEL";
 		}
+		else if (learnState == LearnState::FailedOverrun)
+		{
+			mainTxt = "LEARN OVERRUN";
+			subTxt = "SYSTEM BUSY / TRY AGAIN";
+		}
 
-		g.setColour(learnState == LearnState::Failed ? BalancerTheme::meterYellow : BalancerTheme::textPrimary);
+		const bool learnFailed = learnState == LearnState::Failed || learnState == LearnState::FailedOverrun;
+		g.setColour(learnFailed ? BalancerTheme::meterYellow : BalancerTheme::textPrimary);
 		g.drawText(mainTxt, lb.getX(), lb.getY() + 5, lb.getWidth(), 18, juce::Justification::centred);
 		g.setColour(learnState == LearnState::Learned ? BalancerTheme::cyanBright
-			: (learnState == LearnState::Failed ? BalancerTheme::meterYellow : BalancerTheme::textSecondary));
+			: (learnFailed ? BalancerTheme::meterYellow : BalancerTheme::textSecondary));
 		g.setFont(juce::FontOptions(9.5f, juce::Font::plain));
 		g.drawText(subTxt, lb.getX(), lb.getY() + 22, lb.getWidth(), 14, juce::Justification::centred);
 

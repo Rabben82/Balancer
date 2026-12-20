@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "DSP/LearnedProfileState.h"
 
 BalancerAudioProcessor::BalancerAudioProcessor()
 	: AudioProcessor(BusesProperties()
@@ -231,16 +232,7 @@ void BalancerAudioProcessor::getStateInformation(
 	if (learnedProfile.isValid)
 	{
 		auto* profileXml = xml->createNewChildElement("LEARNED_PROFILE");
-		profileXml->setAttribute("version", 2);
-
-		for (int b = 0; b < AudioAnalyzer::numBands; ++b)
-		{
-			const auto index = static_cast<size_t>(b);
-			profileXml->setAttribute("stereo" + juce::String(b),
-				static_cast<double>(learnedProfile.stereoDb[index]));
-			profileXml->setAttribute("width" + juce::String(b),
-				static_cast<double>(learnedProfile.widthDb[index]));
-		}
+		LearnedProfileState::write(*profileXml, learnedProfile);
 	}
 
 	copyXmlToBinary(*xml, destData);
@@ -258,34 +250,8 @@ void BalancerAudioProcessor::setStateInformation(
 		AudioAnalyzer::SpectralProfile restoredProfile;
 		auto* profileXml = xml->getChildByName("LEARNED_PROFILE");
 
-		if (profileXml != nullptr && profileXml->getIntAttribute("version", 0) == 2)
-		{
-			bool isComplete = true;
-			for (int b = 0; b < AudioAnalyzer::numBands; ++b)
-			{
-				const auto index = static_cast<size_t>(b);
-				const auto stereoName = "stereo" + juce::String(b);
-				const auto widthName = "width" + juce::String(b);
-
-				if (!profileXml->hasAttribute(stereoName) || !profileXml->hasAttribute(widthName))
-				{
-					isComplete = false;
-					break;
-				}
-
-				const double stereoValue = profileXml->getDoubleAttribute(stereoName);
-				const double widthValue = profileXml->getDoubleAttribute(widthName);
-				if (!std::isfinite(stereoValue) || !std::isfinite(widthValue))
-				{
-					isComplete = false;
-					break;
-				}
-
-				restoredProfile.stereoDb[index] = static_cast<float>(stereoValue);
-				restoredProfile.widthDb[index] = static_cast<float>(widthValue);
-			}
-			restoredProfile.isValid = isComplete;
-		}
+		if (profileXml != nullptr)
+			restoredProfile = LearnedProfileState::read(*profileXml);
 
 		// Läs in A/B-snapshots innan privata XML-noder tas bort från APVTS-state.
 		auto restoredState = juce::ValueTree::fromXml(*xml);

@@ -4,6 +4,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include "AudioAnalyzer.h"
@@ -16,6 +17,13 @@ private:
     struct ProbeTrigonometry
     {
         float cosine = 1.0f, sine = 0.0f, cosine2 = 1.0f, sine2 = 0.0f;
+    };
+
+    struct WeightedNode
+    {
+        int band = 0;
+        float weight = 0.0f;
+        ProbeTrigonometry probe{};
     };
 
     // Allocation-free biquad. Coefficients and filter state live in fixed storage.
@@ -787,7 +795,7 @@ private:
         uint64_t processedRevision = ~uint64_t{};
         while (!threadShouldExit())
         {
-            controlWakeEvent.wait(40);
+            controlWakeEvent.wait(needsPeriodicControl ? 2 : 40);
             if (threadShouldExit())
                 break;
 
@@ -848,11 +856,15 @@ private:
         // Learn does not create a new epoch: AudioAnalyzer keeps serving the
         // previous valid profile until the new one is complete, so bumping the
         // epoch here would republish the old Learn result under a new epoch.
+        const bool groupChange = resetRequested || !trackAudioContextInitialised
+            || trackAudioContextLearnedValid != learnedProfile.isValid
+            || trackAudioContextLearnedRevision != learnedProfile.revision;
         const bool structuralChange = resetRequested
             || !trackAudioContextInitialised
             || trackAudioContextMasterMode != isMasterMode
             || trackAudioContextProfileIndex != profileIndex
             || trackAudioContextLearnedValid != learnedProfile.isValid
+            || trackAudioContextLearnedRevision != learnedProfile.revision
             || !arraysEqual(trackAudioContextLearnedStereo, learnedStereo)
             || !arraysEqual(trackAudioContextReferenceStereo, referenceStereo);
         const bool amountChanged = !trackAudioContextInitialised
@@ -871,6 +883,17 @@ private:
             controlLearnedStereoDb[index].store(learnedStereo[index], std::memory_order_relaxed);
             controlReferenceStereoDb[index].store(referenceStereo[index], std::memory_order_relaxed);
         }
+        if (groupChange)
+        {
+            controlHasGroupWeights.store(learnedProfile.hasGroupWeights, std::memory_order_relaxed);
+            controlGroupSampleRate.store(learnedProfile.groupSampleRate, std::memory_order_relaxed);
+            for (int group = 0; group < AudioAnalyzer::spectralGroups; ++group)
+            {
+                const auto index = static_cast<size_t>(group);
+                controlGroupBin[index].store(learnedProfile.groupBin[index], std::memory_order_relaxed);
+                controlGroupWeight[index].store(learnedProfile.groupWeight[index], std::memory_order_relaxed);
+            }
+        }
         controlLearnedValid.store(learnedProfile.isValid, std::memory_order_relaxed);
         controlMatchAmountPct.store(matchAmountPct, std::memory_order_relaxed);
         controlMasterMode.store(isMasterMode, std::memory_order_relaxed);
@@ -886,6 +909,7 @@ private:
         trackAudioContextMasterMode = isMasterMode;
         trackAudioContextProfileIndex = profileIndex;
         trackAudioContextLearnedValid = learnedProfile.isValid;
+        trackAudioContextLearnedRevision = learnedProfile.revision;
         trackAudioContextMatchAmountPct = matchAmountPct;
         trackAudioContextLearnInProgress = learnInProgress;
         trackAudioContextLearnedStereo = learnedStereo;
@@ -899,6 +923,10 @@ private:
                           bool& isMasterMode,
                           int& profileIndex,
                           bool& learnInProgress,
+                          std::array<float, AudioAnalyzer::spectralGroups>& groupBin,
+                          std::array<float, AudioAnalyzer::spectralGroups>& groupWeight,
+                          float& groupSampleRate,
+                          bool& hasGroupWeights,
                           uint64_t& epoch,
                           uint64_t& revision) const noexcept
     {
@@ -919,6 +947,17 @@ private:
             isMasterMode = controlMasterMode.load(std::memory_order_relaxed);
             profileIndex = controlProfileIndex.load(std::memory_order_relaxed);
             learnInProgress = controlLearnInProgress.load(std::memory_order_relaxed);
+            hasGroupWeights = controlHasGroupWeights.load(std::memory_order_relaxed);
+            groupSampleRate = controlGroupSampleRate.load(std::memory_order_relaxed);
+            if (hasGroupWeights)
+            {
+                for (int group = 0; group < AudioAnalyzer::spectralGroups; ++group)
+                {
+                    const auto index = static_cast<size_t>(group);
+                    groupBin[index] = controlGroupBin[index].load(std::memory_order_relaxed);
+                    groupWeight[index] = controlGroupWeight[index].load(std::memory_order_relaxed);
+                }
+            }
             epoch = trackEpoch.load(std::memory_order_relaxed);
             revision = trackContextRevision.load(std::memory_order_relaxed);
 
@@ -1028,6 +1067,111 @@ private:
         mean /= static_cast<float>(numBands);
         for (int band = 0; band < numBands; ++band)
             normalisedResponse[static_cast<size_t>(band)] = rawResponse[static_cast<size_t>(band)] - mean;
+    }
+
+    bool prepareWeightedNodes(const std::array<float, AudioAnalyzer::spectralGroups>& groupBin,
+                              const std::array<float, AudioAnalyzer::spectralGroups>& groupWeight,
+                              float groupSampleRate, bool hasGroupWeights) noexcept
+    {
+        weightedNodeCount = 0;
+        if (!hasGroupWeights || !std::isfinite(groupSampleRate)
+            || std::abs(static_cast<double>(groupSampleRate) - sampleRate) > sampleRate * 0.0001)
+            return false;
+
+        std::array<double, numBands> totals{};
+        for (int band = 0; band < numBands; ++band)
+        {
+            for (int group = 0; group < AudioAnalyzer::spectralGroupsPerBand; ++group)
+            {
+                const auto index = static_cast<size_t>(band * AudioAnalyzer::spectralGroupsPerBand + group);
+                const float weight = groupWeight[index];
+                const float bin = groupBin[index];
+                if (!std::isfinite(weight) || weight < 0.0f || !std::isfinite(bin)
+                    || (weight > 0.0f && (bin < 1.0f || bin >= static_cast<float>(AudioAnalyzer::numBins))))
+                {
+                    weightedNodeCount = 0;
+                    return false;
+                }
+                totals[static_cast<size_t>(band)] += weight;
+                if (weight <= 0.0f)
+                    continue;
+
+                const double omega = 2.0 * juce::MathConstants<double>::pi
+                    * static_cast<double>(bin) / AudioAnalyzer::fftSize;
+                weightedNodes[weightedNodeCount++] = {
+                    band, weight,
+                    { static_cast<float>(std::cos(omega)), static_cast<float>(std::sin(omega)),
+                      static_cast<float>(std::cos(2.0 * omega)), static_cast<float>(std::sin(2.0 * omega)) }
+                };
+            }
+        }
+        for (const auto total : totals)
+            if (std::abs(total - 1.0) > 0.01)
+            {
+                weightedNodeCount = 0;
+                return false;
+            }
+        return weightedNodeCount > 0;
+    }
+
+    void calculateWeightedResponse(const std::array<float, numBands>& gains,
+                                   std::array<float, AudioAnalyzer::spectralGroups>& nodeResponseDb,
+                                   std::array<float, numBands>& rawResponse,
+                                   std::array<float, numBands>& normalisedResponse) const noexcept
+    {
+        std::array<Biquad, numBands> filters{};
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto index = static_cast<size_t>(band);
+            filters[index].setPeak(bandCosOmega[index], bandSinOmega[index], 3.6f, gains[index]);
+        }
+        std::array<double, numBands> energy{};
+        for (size_t nodeIndex = 0; nodeIndex < weightedNodeCount; ++nodeIndex)
+        {
+            const auto& node = weightedNodes[nodeIndex];
+            float responseDb = 0.0f;
+            for (const auto& filter : filters)
+                responseDb += filter.getMagnitudeDb(node.probe);
+            nodeResponseDb[nodeIndex] = responseDb;
+            energy[static_cast<size_t>(node.band)] += node.weight
+                * std::pow(10.0, static_cast<double>(responseDb) / 10.0);
+        }
+        float mean = 0.0f;
+        for (size_t band = 0; band < rawResponse.size(); ++band)
+        {
+            rawResponse[band] = static_cast<float>(10.0 * std::log10(juce::jmax(1.0e-20, energy[band])));
+            mean += rawResponse[band];
+        }
+        mean /= static_cast<float>(numBands);
+        for (size_t band = 0; band < normalisedResponse.size(); ++band)
+            normalisedResponse[band] = rawResponse[band] - mean;
+    }
+
+    void weightedCandidateResponse(const Biquad& oldFilter, const Biquad& newFilter,
+                                   const std::array<float, AudioAnalyzer::spectralGroups>& currentNodeDb,
+                                   std::array<float, AudioAnalyzer::spectralGroups>& candidateNodeDb,
+                                   std::array<float, numBands>& rawResponse,
+                                   std::array<float, numBands>& normalisedResponse) const noexcept
+    {
+        std::array<double, numBands> energy{};
+        for (size_t nodeIndex = 0; nodeIndex < weightedNodeCount; ++nodeIndex)
+        {
+            const auto& node = weightedNodes[nodeIndex];
+            const float responseDb = currentNodeDb[nodeIndex]
+                + newFilter.getMagnitudeDb(node.probe) - oldFilter.getMagnitudeDb(node.probe);
+            candidateNodeDb[nodeIndex] = responseDb;
+            energy[static_cast<size_t>(node.band)] += node.weight
+                * std::pow(10.0, static_cast<double>(responseDb) / 10.0);
+        }
+        float mean = 0.0f;
+        for (size_t band = 0; band < rawResponse.size(); ++band)
+        {
+            rawResponse[band] = static_cast<float>(10.0 * std::log10(juce::jmax(1.0e-20, energy[band])));
+            mean += rawResponse[band];
+        }
+        mean /= static_cast<float>(numBands);
+        for (size_t band = 0; band < normalisedResponse.size(); ++band)
+            normalisedResponse[band] = rawResponse[band] - mean;
     }
 
     // A locked band's normalised response must stay within lockToleranceDb of
@@ -1248,6 +1392,21 @@ private:
         endSeqWrite(trackDiagnosticSequence, sequence);
     }
 
+    bool trackDiagnosticsPublishDue(uint64_t epoch) noexcept
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (!trackDiagnosticPublished
+            || trackDiagnosticEpochPublished != epoch
+            || now - lastTrackDiagnosticPublish >= std::chrono::milliseconds(40))
+        {
+            trackDiagnosticPublished = true;
+            trackDiagnosticEpochPublished = epoch;
+            lastTrackDiagnosticPublish = now;
+            return true;
+        }
+        return false;
+    }
+
     void resetTrackDriftDiagnostics() noexcept
     {
         trackDriftReferenceValid = false;
@@ -1292,12 +1451,14 @@ private:
             clearTrackDiagnostics();
 
         std::array<float, numBands> learned{}, reference{}, applied{}, raw{}, response{};
-        bool valid = false, master = false, learning = false;
-        float amount = 0.0f;
+        std::array<float, AudioAnalyzer::spectralGroups> groupBin{}, groupWeight{};
+        bool valid = false, master = false, learning = false, hasGroupWeights = false;
+        float amount = 0.0f, groupSampleRate = 0.0f;
         int profileIndex = 0;
         uint64_t epoch = 0, revision = 0;
         if (!readTrackContext(learned, reference, valid, amount, master, profileIndex,
-                              learning, epoch, revision) || !readAppliedTrackGains(applied))
+                              learning, groupBin, groupWeight, groupSampleRate, hasGroupWeights,
+                              epoch, revision) || !readAppliedTrackGains(applied))
             return true;
 
         calculateResponse(applied, raw, response);
@@ -1314,6 +1475,7 @@ private:
             std::array<TrackBandDiagnostics, numBands> inactive{};
             publishTrackDiagnosticsSnapshot(inactive, epoch, revision, amount);
             jointSolverInitialised = false;
+            weightedNodeCount = 0;
             return false;
         }
 
@@ -1336,39 +1498,53 @@ private:
             target[i] = full[i] * scale;
         }
 
+        if (weightedNodesEpoch != epoch)
+        {
+            jointSolverWeighted = prepareWeightedNodes(groupBin, groupWeight, groupSampleRate, hasGroupWeights);
+            weightedNodesEpoch = epoch;
+        }
         if (!jointSolverInitialised || jointSolverEpoch != epoch || jointSolverRevision != revision)
         {
             jointSolverInitialised = true;
             jointSolverEpoch = epoch;
             jointSolverRevision = revision;
             jointSolverStepDb = 2.0f;
+            jointSolverBandCursor = 0;
+            jointSolverSweepImproved = false;
             jointSolverGains = applied;
             for (size_t i = 0; i < jointSolverGains.size(); ++i)
                 jointSolverGains[i] = juce::jlimit(trackMinimumGainDb(i),
                     hasSignal[i] ? 15.0f : 0.0f, jointSolverGains[i]);
+            if (jointSolverWeighted)
+                calculateWeightedResponse(jointSolverGains, jointSolverNodeDb,
+                                          jointSolverRawResponse, jointSolverResponse);
+            else
+                calculateResponse(jointSolverGains, jointSolverRawResponse, jointSolverResponse);
         }
 
-        // One deterministic coordinate sweep per control tick. Candidate costs
-        // use the complete normalized 32-filter response and adjacent-gain
-        // regularization; no optimizer work runs on the audio thread.
         constexpr float smoothWeight = 0.3f;
         constexpr float minimumStepDb = 0.015625f;
         if (scale <= 0.000001f)
         {
             jointSolverGains.fill(0.0f);
             jointSolverStepDb = 0.0f;
+            jointSolverBandCursor = 0;
+            jointSolverSweepImproved = false;
+            if (jointSolverWeighted)
+                calculateWeightedResponse(jointSolverGains, jointSolverNodeDb,
+                                          jointSolverRawResponse, jointSolverResponse);
+            else
+                calculateResponse(jointSolverGains, jointSolverRawResponse, jointSolverResponse);
         }
         else if (jointSolverStepDb >= minimumStepDb)
         {
-            std::array<float, numBands> solverRaw{}, solverResponse{};
-            calculateResponse(jointSolverGains, solverRaw, solverResponse);
-            const auto cost = [&](const std::array<float, numBands>& r,
+            const auto cost = [&](const std::array<float, numBands>& curve,
                                   const std::array<float, numBands>& gains)
             {
                 double value = 0.0;
                 for (size_t i = 0; i < gains.size(); ++i)
                 {
-                    const double error = r[i] - target[i];
+                    const double error = curve[i] - target[i];
                     value += error * error;
                     if (i != 0)
                     {
@@ -1378,35 +1554,49 @@ private:
                 }
                 return value;
             };
-            double bestCost = cost(solverResponse, jointSolverGains);
-            bool improved = false;
-            for (int band = 0; band < numBands; ++band)
+
+            constexpr int bandsPerTick = 2;
+            const int endBand = juce::jmin(numBands, jointSolverBandCursor + bandsPerTick);
+            for (; jointSolverBandCursor < endBand; ++jointSolverBandCursor)
             {
-                const auto i = static_cast<size_t>(band);
+                const auto i = static_cast<size_t>(jointSolverBandCursor);
                 const float original = jointSolverGains[i];
                 Biquad oldFilter;
                 oldFilter.setPeak(bandCosOmega[i], bandSinOmega[i], 3.6f, original);
                 float chosen = original;
-                std::array<float, numBands> chosenRaw = solverRaw, chosenResponse = solverResponse;
+                double bestCost = cost(jointSolverResponse, jointSolverGains);
+                auto chosenRaw = jointSolverRawResponse;
+                auto chosenResponse = jointSolverResponse;
+                auto chosenNodes = jointSolverNodeDb;
                 for (float direction : { -1.0f, 1.0f })
                 {
                     const float candidate = juce::jlimit(trackMinimumGainDb(i),
                         hasSignal[i] ? 15.0f : 0.0f, original + direction * jointSolverStepDb);
                     if (candidate == original)
                         continue;
-                    Biquad filter;
-                    filter.setPeak(bandCosOmega[i], bandSinOmega[i], 3.6f, candidate);
+                    Biquad candidateFilter;
+                    candidateFilter.setPeak(bandCosOmega[i], bandSinOmega[i], 3.6f, candidate);
                     std::array<float, numBands> candidateRaw{}, candidateResponse{};
-                    float candidateMean = 0.0f;
-                    for (size_t probe = 0; probe < candidateRaw.size(); ++probe)
+                    std::array<float, AudioAnalyzer::spectralGroups> candidateNodes{};
+                    if (jointSolverWeighted)
                     {
-                        candidateRaw[probe] = solverRaw[probe] + filter.getMagnitudeDb(responseProbe[probe])
-                            - oldFilter.getMagnitudeDb(responseProbe[probe]);
-                        candidateMean += candidateRaw[probe];
+                        weightedCandidateResponse(oldFilter, candidateFilter, jointSolverNodeDb,
+                                                  candidateNodes, candidateRaw, candidateResponse);
                     }
-                    candidateMean /= static_cast<float>(numBands);
-                    for (size_t probe = 0; probe < candidateRaw.size(); ++probe)
-                        candidateResponse[probe] = candidateRaw[probe] - candidateMean;
+                    else
+                    {
+                        float candidateMean = 0.0f;
+                        for (size_t probe = 0; probe < candidateRaw.size(); ++probe)
+                        {
+                            candidateRaw[probe] = jointSolverRawResponse[probe]
+                                + candidateFilter.getMagnitudeDb(responseProbe[probe])
+                                - oldFilter.getMagnitudeDb(responseProbe[probe]);
+                            candidateMean += candidateRaw[probe];
+                        }
+                        candidateMean /= static_cast<float>(numBands);
+                        for (size_t probe = 0; probe < candidateRaw.size(); ++probe)
+                            candidateResponse[probe] = candidateRaw[probe] - candidateMean;
+                    }
                     jointSolverGains[i] = candidate;
                     const double candidateCost = cost(candidateResponse, jointSolverGains);
                     if (candidateCost + 1.0e-7 < bestCost)
@@ -1415,18 +1605,27 @@ private:
                         chosen = candidate;
                         chosenRaw = candidateRaw;
                         chosenResponse = candidateResponse;
+                        if (jointSolverWeighted)
+                            chosenNodes = candidateNodes;
                     }
                 }
                 jointSolverGains[i] = chosen;
                 if (chosen != original)
                 {
-                    improved = true;
-                    solverRaw = chosenRaw;
-                    solverResponse = chosenResponse;
+                    jointSolverSweepImproved = true;
+                    jointSolverRawResponse = chosenRaw;
+                    jointSolverResponse = chosenResponse;
+                    if (jointSolverWeighted)
+                        jointSolverNodeDb = chosenNodes;
                 }
             }
-            if (!improved)
-                jointSolverStepDb *= 0.5f;
+            if (jointSolverBandCursor >= numBands)
+            {
+                if (!jointSolverSweepImproved)
+                    jointSolverStepDb *= 0.5f;
+                jointSolverSweepImproved = false;
+                jointSolverBandCursor = 0;
+            }
         }
 
         publishTargetSnapshot(jointSolverGains, epoch, revision);
@@ -1440,18 +1639,20 @@ private:
             const bool bandSmoothing = std::abs(applied[i] - jointSolverGains[i]) > 0.02f;
             d.status = static_cast<int>(!hasSignal[i] ? TrackBandStatus::Inactive
                 : limited ? TrackBandStatus::GainLimited
-                : std::abs(target[i] - response[i]) <= 0.1f ? TrackBandStatus::HeldAtAmount
+                : std::abs(target[i] - jointSolverResponse[i]) <= 0.1f ? TrackBandStatus::HeldAtAmount
                 : jointSolverStepDb < minimumStepDb && !bandSmoothing ? TrackBandStatus::BestFit
                 : TrackBandStatus::Active);
             d.fullDifferenceDb = full[i];
             d.amountTargetDb = target[i];
-            d.normalisedResponseDb = response[i];
+            d.normalisedResponseDb = jointSolverResponse[i];
             d.activeTargetDb = target[i];
-            d.residualDb = target[i] - response[i];
+            d.residualDb = target[i] - jointSolverResponse[i];
             smoothing = smoothing || bandSmoothing;
         }
-        publishTrackDiagnosticsSnapshot(diagnostics, epoch, revision, amount);
-        return jointSolverStepDb >= minimumStepDb || smoothing;
+        if (trackDiagnosticsPublishDue(epoch))
+            publishTrackDiagnosticsSnapshot(diagnostics, epoch, revision, amount);
+        return jointSolverStepDb >= minimumStepDb || smoothing
+            || (scale > 0.000001f && jointSolverBandCursor != 0);
     }
 
 #if defined(BALANCER_ENABLE_TRACK_CUT_TEST_HOOK)
@@ -1465,14 +1666,18 @@ private:
         bool learnedValid = false;
         bool isMasterMode = false;
         bool learnInProgress = false;
+        bool hasGroupWeights = false;
         float matchAmountPct = 0.0f;
+        float groupSampleRate = 0.0f;
         int profileIndex = 0;
         uint64_t epoch = 0;
         uint64_t revision = 0;
+        std::array<float, AudioAnalyzer::spectralGroups> groupBin{}, groupWeight{};
 
         if (!readTrackContext(learnedStereo, referenceStereo, learnedValid,
                               matchAmountPct, isMasterMode, profileIndex,
-                              learnInProgress, epoch, revision))
+                              learnInProgress, groupBin, groupWeight, groupSampleRate,
+                              hasGroupWeights, epoch, revision))
             return true;
 
         std::array<float, numBands> appliedGain{};
@@ -1900,9 +2105,13 @@ private:
 
     std::array<std::atomic<float>, numBands> controlLearnedStereoDb{};
     std::array<std::atomic<float>, numBands> controlReferenceStereoDb{};
+    std::array<std::atomic<float>, AudioAnalyzer::spectralGroups> controlGroupBin{};
+    std::array<std::atomic<float>, AudioAnalyzer::spectralGroups> controlGroupWeight{};
     std::array<std::atomic<float>, numBands> targetGainDb{};
     std::array<std::atomic<float>, numBands> appliedTrackGainDb{};
     std::atomic<bool> controlLearnedValid{ false };
+    std::atomic<bool> controlHasGroupWeights{ false };
+    std::atomic<float> controlGroupSampleRate{ 0.0f };
     std::atomic<float> controlMatchAmountPct{ 0.0f };
     std::atomic<bool> controlMasterMode{ false };
     std::atomic<int> controlProfileIndex{ 0 };
@@ -1912,6 +2121,7 @@ private:
     bool trackAudioContextInitialised = false;
     bool trackAudioContextMasterMode = false;
     bool trackAudioContextLearnedValid = false;
+    uint64_t trackAudioContextLearnedRevision = 0u;
     bool trackAudioContextLearnInProgress = false;
     int trackAudioContextProfileIndex = -1;
     float trackAudioContextMatchAmountPct = -1.0f;
@@ -1922,7 +2132,16 @@ private:
     bool controlStateInitialised = false;
     bool jointSolverInitialised = false;
     uint64_t jointSolverEpoch = 0, jointSolverRevision = 0;
+    uint64_t weightedNodesEpoch = 0u;
     float jointSolverStepDb = 2.0f;
+    int jointSolverBandCursor = 0;
+    size_t weightedNodeCount = 0;
+    bool jointSolverWeighted = false;
+    bool jointSolverSweepImproved = false;
+    std::array<WeightedNode, AudioAnalyzer::spectralGroups> weightedNodes{};
+    std::array<float, AudioAnalyzer::spectralGroups> jointSolverNodeDb{};
+    std::array<float, numBands> jointSolverRawResponse{};
+    std::array<float, numBands> jointSolverResponse{};
     std::array<float, numBands> jointSolverGains{};
 #if defined(BALANCER_ENABLE_TRACK_CUT_TEST_HOOK)
     bool testRelaxHighBandCut = false;
@@ -1948,6 +2167,9 @@ private:
     std::atomic<uint64_t> trackDiagnosticEpoch{ 0u };
     std::atomic<uint64_t> trackDiagnosticRevision{ 0u };
     std::atomic<float> trackDiagnosticMatchAmountPct{ 0.0f };
+    bool trackDiagnosticPublished = false;
+    uint64_t trackDiagnosticEpochPublished = 0u;
+    std::chrono::steady_clock::time_point lastTrackDiagnosticPublish{};
     std::array<std::atomic<uint32_t>, static_cast<size_t>(numBands * diagWordsPerBand)> trackDiagnosticWords{};
     std::atomic<bool> trackDiagnosticsClearRequested{ false };
     // Control-thread-only state for the drift diagnostic.

@@ -117,7 +117,7 @@ private:
 	bool isBypassed = false;
 	bool isStateA = true;
 
-	enum class LearnState { Idle, Listening, Learned, Failed };
+	enum class LearnState { Idle, Listening, Learned, Failed, FailedOverrun };
 	LearnState learnState = LearnState::Idle;
 	float learnProgress = 0.0f;
 	int learnFailureTicks = 0;
