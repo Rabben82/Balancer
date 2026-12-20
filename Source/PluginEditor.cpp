@@ -227,13 +227,185 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	tiltSlider.onValueChange();
 	outputSlider.onValueChange();
 
+	trackDiagnosticsButton.setClickingTogglesState(true);
+	trackDiagnosticsButton.setTooltip("Track Match diagnostics per band");
+	trackDiagnosticsButton.onClick = [this]
+		{
+			const bool show = trackDiagnosticsButton.getToggleState();
+			trackDiagnosticsView.setVisible(show);
+			audioProcessor.getEngine().setTonalMeasurementEnabled(show);
+			if (show)
+			{
+				trackDiagnosticsView.toFront(false);
+				updateTrackDiagnosticsView();
+			}
+		};
+	addAndMakeVisible(trackDiagnosticsButton);
+
+	trackDiagnosticsView.setViewedComponent(&trackDiagnosticsTable, false);
+	trackDiagnosticsView.setScrollBarsShown(true, false);
+	trackDiagnosticsView.setScrollBarThickness(8);
+	addChildComponent(trackDiagnosticsView);
+
 	setSize(420, 820);
 	startTimerHz(30);
 }
 
+void BalancerAudioProcessorEditor::updateTrackDiagnosticsView()
+{
+	// One complete snapshot from a single control update; on a failed read the
+	// previous snapshot is kept rather than mixing values from two updates.
+	auto data = trackDiagnosticsTable.getData();
+	MatchProcessor::TrackDiagnosticsSnapshot snapshot;
+	if (audioProcessor.getEngine().copyTrackDiagnosticsSnapshot(snapshot))
+	{
+		data.snapshot = snapshot;
+		data.valid = true;
+	}
+	else
+	{
+		++data.failedReads;
+	}
+	if (!audioProcessor.getEngine().copyTonalMeasurement(data.measurement))
+		data.measurement = {};
+	trackDiagnosticsTable.setData(data);
+}
+
+void TrackDiagnosticsTable::paint(juce::Graphics& g)
+{
+	g.fillAll(juce::Colours::black);
+	g.setColour(BalancerTheme::textMuted);
+	g.drawRect(getLocalBounds());
+
+	// Column right edges; every cell is drawn separately, so no printf-style
+	// formatting (which is wide-char on Windows) is involved.
+	static constexpr int columnRight[] = { 18, 50, 86, 102, 132, 160, 190, 218, 246, 276, 298, 320, 356, 384 };
+	static constexpr const char* headers[] = { "B", "FREQ", "STAT", "LE", "FULL", "AMT", "RESP", "ACT", "RES", "CAP", "BLK", "LIM", "DRIFT", "N" };
+	static constexpr const char* statusNames[] = { "INACT", "ACTIV", "HELD", "LOCK", "LOCKH", "BLOCK", "LIMIT", "FIT" };
+	constexpr int numColumns = 14;
+	constexpr int x0 = 4;
+
+	const auto drawCell = [&g](int column, int y, const juce::String& text)
+	{
+		const int left = column == 0 ? x0 : columnRight[column - 1] + 2;
+		g.drawText(text, left, y, columnRight[column] - left, rowHeight, juce::Justification::centredRight, false);
+	};
+	const auto drawLine = [&g, this](int y, const juce::String& text)
+	{
+		g.drawText(text, x0 + 2, y, getWidth() - 2 * x0, rowHeight, juce::Justification::centredLeft, false);
+	};
+	const auto db = [](float value) { return juce::String(value, 1); };
+	const auto band = [](int value) { return value >= 0 ? juce::String(value) : juce::String("-"); };
+
+	const auto& s = data.snapshot;
+	float worstDrift = 0.0f;
+	for (const auto& b : s.bands)
+		worstDrift = juce::jmax(worstDrift, b.maxDriftExcessDb);
+
+	g.setFont(juce::FontOptions(10.0f, juce::Font::plain));
+	g.setColour(data.valid ? BalancerTheme::textPrimary : BalancerTheme::meterYellow);
+	int y = 4;
+	drawLine(y, (data.valid ? juce::String() : juce::String("NO SNAPSHOT YET  "))
+		+ "UPD " + juce::String(static_cast<juce::int64>(s.update))
+		+ "  EPOCH " + juce::String(static_cast<juce::int64>(s.epoch))
+		+ "  MATCH " + juce::String(s.matchAmountPct, 1) + "%"
+		+ "  MAX DRIFT " + juce::String(worstDrift, 3) + " dB"
+		+ (data.failedReads > 0 ? "  RETRIES " + juce::String(data.failedReads) : juce::String()));
+	y += rowHeight;
+	g.setColour(BalancerTheme::textSecondary);
+	drawLine(y, "FULL=ref diff  AMT=amount target  RESP=model response  ACT=active target");
+	y += rowHeight;
+	drawLine(y, "RES=ACT-RESP  HELD=near target  LIMIT=gain bound  FIT=solver stopped");
+	y += rowHeight;
+	drawLine(y, "Legacy lock / block / drift columns are inactive in joint Track Match");
+	y += rowHeight;
+	const auto& measurement = data.measurement;
+	const bool hasCompleteWindow = measurement.sampleRate > 0.0
+		&& measurement.elapsedSeconds * measurement.sampleRate >= AudioAnalyzer::fftSize;
+	const juce::String measurementStatus = !measurement.active ? "OFF"
+		: measurement.unsupportedRate ? "RATE UNSUPPORTED"
+		: !hasCompleteWindow ? "WAITING"
+		: measurement.weak ? "WEAK"
+		: measurement.ready ? "READY" : "WAITING";
+	drawLine(y, "MEASURE " + measurementStatus
+		+ (measurement.interrupted ? "  INTERRUPTED" : "")
+		+ "  FR " + juce::String(static_cast<juce::int64>(measurement.frames))
+		+ "  " + juce::String(measurement.elapsedSeconds, 1) + "s"
+		+ "  " + juce::String(juce::roundToInt(measurement.sampleRate)) + "Hz");
+	y += rowHeight;
+	drawLine(y, "IN / OUT = normalized spectra; REF = selected profile");
+	y += rowHeight;
+	drawLine(y, "DELTA=OUT-REF  TRANS=OUT-IN (relative, not absolute)");
+	y += rowHeight;
+	drawLine(y, "32768 FFT / 50% overlap; IN and OUT share valid windows");
+	y += rowHeight;
+	drawLine(y, "Average since DIAG/profile reset; REF may be a track median");
+	y += rowHeight;
+
+	g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
+	g.setColour(BalancerTheme::cyanBright);
+	for (int column = 0; column < numColumns; ++column)
+		drawCell(column, y, headers[column]);
+	y += rowHeight;
+
+	g.setFont(juce::FontOptions(10.0f, juce::Font::plain));
+	for (int index = 0; index < numBands; ++index, y += 2 * rowHeight)
+	{
+		const auto& b = s.bands[static_cast<size_t>(index)];
+		if ((index & 1) != 0)
+		{
+			g.setColour(juce::Colours::white.withAlpha(0.05f));
+			g.fillRect(1, y, getWidth() - 2, 2 * rowHeight);
+		}
+
+		const float hz = AudioAnalyzer::getBandCenterFrequency(index);
+		const int statusIndex = juce::jlimit(0, 7, b.status);
+		const juce::String values[] = {
+			juce::String(index),
+			hz >= 1000.0f ? juce::String(hz / 1000.0f, 1) + "k" : juce::String(juce::roundToInt(hz)),
+			statusNames[statusIndex],
+			juce::String(b.locked ? "L" : "") + (b.lockEngaged ? "E" : ""),
+			db(b.fullDifferenceDb),
+			db(b.amountTargetDb),
+			db(b.normalisedResponseDb),
+			db(b.activeTargetDb),
+			db(b.residualDb),
+			b.locked ? db(b.permanentCapDb) : juce::String("--"),
+			band(b.blockedByBand),
+			band(b.limitedByBand),
+			b.locked || b.driftEvents > 0 ? juce::String(b.maxDriftExcessDb, 3) : juce::String("-"),
+			juce::String(static_cast<int>(b.driftEvents))
+		};
+
+		const auto rowColour = statusIndex == 5 ? BalancerTheme::meterYellow
+			: b.locked ? BalancerTheme::cyanBright : BalancerTheme::textPrimary;
+		for (int column = 0; column < numColumns; ++column)
+		{
+			const bool driftColumn = column == 12 || column == 13;
+			g.setColour(driftColumn && b.driftEvents > 0 ? BalancerTheme::meterYellow
+				: column == 2 || column == 3 || column == 10 || column == 11 ? rowColour
+				: BalancerTheme::textPrimary);
+			drawCell(column, y, values[column]);
+		}
+		const auto measurementIndex = static_cast<size_t>(index);
+		const auto measured = [&db, &measurement](float value)
+		{
+			return measurement.ready && !measurement.weak ? db(value) : juce::String("--");
+		};
+		g.setColour(BalancerTheme::textSecondary);
+		drawLine(y + rowHeight,
+			"    IN " + measured(measurement.inputDb[measurementIndex])
+			+ "  OUT " + measured(measurement.outputDb[measurementIndex])
+			+ "  REF " + measured(measurement.referenceDb[measurementIndex])
+			+ "  DELTA " + measured(measurement.outputDb[measurementIndex] - measurement.referenceDb[measurementIndex])
+			+ "  TRANS " + measured(measurement.outputDb[measurementIndex] - measurement.inputDb[measurementIndex]));
+	}
+}
 BalancerAudioProcessorEditor::~BalancerAudioProcessorEditor()
 {
 	stopTimer();
+	if (trackDiagnosticsButton.getToggleState())
+		audioProcessor.getEngine().setTonalMeasurementEnabled(false);
 	setLookAndFeel(nullptr);
 }
 
@@ -407,56 +579,11 @@ void BalancerAudioProcessorEditor::timerCallback()
 		const auto prefix = value > 0.05f ? "+" : "";
 		return prefix + juce::String(value, 1);
 	};
-	std::array<float, AudioAnalyzer::numBands> sourceEqDb{};
-	std::array<float, AudioAnalyzer::numBands> referenceEqDb{};
-	std::array<float, AudioAnalyzer::numBands> differenceEqDb{};
-	std::array<float, AudioAnalyzer::numBands> requestedEqDb{};
-	std::array<float, AudioAnalyzer::numBands> appliedEqDb{};
-	engine.copyMatchEqDiagnostics(sourceEqDb, referenceEqDb, differenceEqDb,
-	                              requestedEqDb, appliedEqDb);
-	std::array<float, AudioAnalyzer::numBands> actualInputShapeDb{};
-	std::array<float, AudioAnalyzer::numBands> actualOutputShapeDb{};
-	engine.copyActualSpectrumDiagnostics(actualInputShapeDb, actualOutputShapeDb);
-	const bool hasActualSpectrum = engine.hasActualSpectrumDiagnostics();
-
 	std::array<float, MatchProcessor::numDiagnosticBands> midInputDb{};
 	std::array<float, MatchProcessor::numDiagnosticBands> midOutputDb{};
 	std::array<float, MatchProcessor::numDiagnosticBands> sideInputDb{};
 	std::array<float, MatchProcessor::numDiagnosticBands> sideOutputDb{};
 	engine.copyMidSideSignalDiagnostics(midInputDb, midOutputDb, sideInputDb, sideOutputDb);
-
-	// IN and OUT are measured normalized spectra; REF is the selected normalized profile.
-	juce::String eqDiagnosticLines = "BAND  IN  OUT  REF  ERR (dB)";
-	for (int row = 0; row < 16; ++row)
-	{
-		juce::String line;
-		for (int column = 0; column < 2; ++column)
-		{
-			const int band = row * 2 + column;
-			const auto index = static_cast<size_t>(band);
-			const float frequencyKhz = AudioAnalyzer::getBandCenterFrequency(band) / 1000.0f;
-			const juce::String frequencyLabel = frequencyKhz >= 1.0f
-				? juce::String(frequencyKhz, 1) + "k"
-				: juce::String(juce::roundToInt(frequencyKhz * 1000.0f)) + "Hz";
-			const auto measuredValue = [&compactDb, hasActualSpectrum](float value)
-			{
-				return hasActualSpectrum ? compactDb(value) : juce::String("--");
-			};
-			const auto referenceValue = [&compactDb, hasStereoLearn](float value)
-			{
-				return hasStereoLearn ? compactDb(value) : juce::String("--");
-			};
-			const float measuredErrorDb = actualOutputShapeDb[index] - referenceEqDb[index];
-			const juce::String entry = frequencyLabel
-				+ " I" + measuredValue(actualInputShapeDb[index])
-				+ " O" + measuredValue(actualOutputShapeDb[index])
-				+ " R" + referenceValue(referenceEqDb[index])
-				+ " E" + (hasActualSpectrum && hasStereoLearn
-					? compactDb(measuredErrorDb) : juce::String("--"));
-			line += (line.isEmpty() ? "" : "  |  ") + entry;
-		}
-		eqDiagnosticLines += "\n" + line;
-	}
 
 	// Real input/output deltas. Positive WIDTH means Side increased relative to Mid.
 	const std::array<juce::String, MatchProcessor::numDiagnosticBands> bandNames{
@@ -481,10 +608,16 @@ void BalancerAudioProcessorEditor::timerCallback()
 		+ " | HIGH " + signedDb(highCorrection)
 		+ "\nMATCH INPUT " + juce::String(effectiveMatchAmount, 1) + "%"
 		+ " | L/R EQ DIFF " + juce::String(matchEqLrResponseDifferenceDb, 4) + " dB"
-		+ "\nMEASURED SHAPE dB: IN=REAL INPUT OUT=AFTER MATCH EQ REF=PROFILE ERR=OUT-REF"
-		+ "\n" + eqDiagnosticLines
+		+ "\nMEASURED SHAPE: open TRACK DIAG"
 		+ "\n" + signalDiagnosticLines,
 		juce::dontSendNotification);
+
+	// 10 Hz keeps the table live but readable; repaint happens only on change.
+	if (trackDiagnosticsView.isVisible() && ++trackDiagnosticsTicks >= 3)
+	{
+		trackDiagnosticsTicks = 0;
+		updateTrackDiagnosticsView();
+	}
 
 	// Läs riktiga realtidsnivåer (IN och OUT) samt Auto Gain-kompensation från BalancerEngine
 	inMeterLevelL = engine.getInputLevelL();
@@ -880,6 +1013,11 @@ void BalancerAudioProcessorEditor::resized()
 	stereoMatchSlider.setBounds((getWidth() - stereoSize) / 2, matchSlider.getBottom() + 58, stereoSize, stereoSize);
 	stereoMatchValueLabel.setBounds((getWidth() - 60) / 2, stereoMatchSlider.getBottom() - 4, 60, 15);
 	stereoDiagnosticLabel.setBounds(8, stereoMatchSlider.getBottom() + 5, getWidth() - 16, 164);
+	trackDiagnosticsView.setBounds(mainArea.reduced(4, 2));
+	trackDiagnosticsTable.setSize(trackDiagnosticsView.getWidth() - trackDiagnosticsView.getScrollBarThickness(),
+		TrackDiagnosticsTable::getContentHeight());
+	// Top-right corner of the reference profile panel: reachable without scrolling the plugin window.
+	trackDiagnosticsButton.setBounds(profileBoxRect.getRight() - 48, profileBoxRect.getY() + 5, 40, 17);
 
 	// Nedre kontroller: TILT, AUTO GAIN, OUTPUT
 	int sideKnobSize = 72;

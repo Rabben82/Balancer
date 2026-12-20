@@ -5,6 +5,45 @@
 #include "BalancerLookAndFeel.h"
 #include "ProfileCreatorComponent.h"
 
+// Test diagnostics: per-band Track Match controller state, drawn as an opaque
+// table so nothing underneath shows through and scrolling is preserved.
+class TrackDiagnosticsTable : public juce::Component
+{
+public:
+	static constexpr int numBands = AudioAnalyzer::numBands;
+	static constexpr int rowHeight = 13;
+	static constexpr int headerRows = 10;
+
+	struct Data
+	{
+		MatchProcessor::TrackDiagnosticsSnapshot snapshot;
+		TonalMeasurement::Snapshot measurement;
+		bool valid = false;          // at least one consistent snapshot has been read
+		uint32_t failedReads = 0;    // reads that found no consistent snapshot
+
+		bool operator==(const Data&) const = default;
+	};
+
+	TrackDiagnosticsTable() { setOpaque(true); }
+
+	static int getContentHeight() noexcept { return (headerRows + 2 * numBands) * rowHeight + 8; }
+
+	const Data& getData() const noexcept { return data; }
+
+	void setData(const Data& newData)
+	{
+		if (newData == data)
+			return;
+		data = newData;
+		repaint();
+	}
+
+	void paint(juce::Graphics& g) override;
+
+private:
+	Data data;
+};
+
 class BalancerAudioProcessorEditor : public juce::AudioProcessorEditor,
 	private juce::Timer
 {
@@ -23,6 +62,7 @@ private:
 	void handleProfileCreatorClicked();
 	void handleABClicked();
 	void handleBypassClicked();
+	void updateTrackDiagnosticsView();
 
 	BalancerAudioProcessor& audioProcessor;
 	BalancerLookAndFeel balancerLookAndFeel;
@@ -57,6 +97,12 @@ private:
 	juce::Label tiltValueLabel;
 	juce::Label outputValueLabel;
 	juce::Label autoGainStatusLabel;
+
+	// Test diagnostics: per-band Track Match controller state.
+	juce::TextButton trackDiagnosticsButton{ "DIAG" };
+	juce::Viewport trackDiagnosticsView;
+	TrackDiagnosticsTable trackDiagnosticsTable;
+	int trackDiagnosticsTicks = 0;
 
 	// APVTS Attachments
 	std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> matchAttachment;

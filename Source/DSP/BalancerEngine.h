@@ -68,7 +68,12 @@ public:
 				params.stereoMatch,
 				params.tiltDb,
 				params.isMasterMode,
-				params.profileIndex);
+				params.profileIndex,
+				audioAnalyzer.isLearning());
+		}
+		else
+		{
+			matchProcessor.markTonalMeasurementDiscontinuity();
 		}
 
 		// 4. Applicera Auto Gain, Output Gain och klickfri Bypass
@@ -76,18 +81,16 @@ public:
 	}
 
 	// Learn-styrning & status
-	void startLearn() noexcept
-	{
-		matchProcessor.resetTrackAdaptation();
-		audioAnalyzer.startLearn();
-	}
+	// Track adaptation follows the learned profile content: Learn in progress
+	// holds the current correction, and a completed or restored profile is
+	// published as a new epoch by MatchProcessor on the audio thread.
+	void startLearn() noexcept { audioAnalyzer.startLearn(); }
 	void stopLearn() noexcept { audioAnalyzer.stopLearn(); }
 	bool isLearning() const noexcept { return audioAnalyzer.isLearning(); }
 	bool hasLearnedProfile() const noexcept { return audioAnalyzer.hasLearnedProfile(); }
 	AudioAnalyzer::SpectralProfile getLearnedProfileForState() const noexcept { return audioAnalyzer.getLearnedProfileForState(); }
 	void restoreLearnedProfile(const AudioAnalyzer::SpectralProfile& profile) noexcept
 	{
-		matchProcessor.resetTrackAdaptation();
 		audioAnalyzer.restoreLearnedProfile(profile);
 	}
 	float getLearnProgress() const noexcept { return audioAnalyzer.getLearnProgress(); }
@@ -132,14 +135,6 @@ public:
 	bool hasMeasuredLowBandSignal() const noexcept { return matchProcessor.hasMeasuredLowBandSignal(); }
 	bool hasMeasuredHighBandSignal() const noexcept { return matchProcessor.hasMeasuredHighBandSignal(); }
 
-    bool hasActualSpectrumDiagnostics() const noexcept { return matchProcessor.hasActualSpectrumDiagnostics(); }
-
-    void copyActualSpectrumDiagnostics(std::array<float, AudioAnalyzer::numBands>& inputDb,
-                                        std::array<float, AudioAnalyzer::numBands>& outputDb) const noexcept
-    {
-        matchProcessor.copyActualSpectrumDiagnostics(inputDb, outputDb);
-    }
-
      void copyMatchEqDiagnostics(std::array<float, AudioAnalyzer::numBands>& sourceDb,
                                  std::array<float, AudioAnalyzer::numBands>& referenceDb,
                                  std::array<float, AudioAnalyzer::numBands>& differenceDb,
@@ -149,18 +144,19 @@ public:
          matchProcessor.copyMatchEqDiagnostics(sourceDb, referenceDb, differenceDb, requestedDb, appliedDb);
      }
 
-     void copyTrackBandDiagnostics(
-         std::array<int, AudioAnalyzer::numBands>& status,
-         std::array<float, AudioAnalyzer::numBands>& fullDifferenceDb,
-         std::array<float, AudioAnalyzer::numBands>& amountTargetDb,
-         std::array<float, AudioAnalyzer::numBands>& normalisedResponseDb,
-         std::array<float, AudioAnalyzer::numBands>& activeTargetDb,
-         std::array<float, AudioAnalyzer::numBands>& residualDb,
-         std::array<float, AudioAnalyzer::numBands>& permanentCapDb) const noexcept
+     bool copyTrackDiagnosticsSnapshot(MatchProcessor::TrackDiagnosticsSnapshot& snapshot) const noexcept
      {
-         matchProcessor.copyTrackBandDiagnostics(status, fullDifferenceDb, amountTargetDb,
-                                                 normalisedResponseDb, activeTargetDb,
-                                                 residualDb, permanentCapDb);
+         return matchProcessor.copyTrackDiagnosticsSnapshot(snapshot);
+     }
+
+     void setTonalMeasurementEnabled(bool enabled)
+     {
+         matchProcessor.setTonalMeasurementEnabled(enabled);
+     }
+
+     bool copyTonalMeasurement(TonalMeasurement::Snapshot& snapshot) const
+     {
+         return matchProcessor.copyTonalMeasurement(snapshot);
      }
 
      void copyMidSideSignalDiagnostics(std::array<float, MatchProcessor::numDiagnosticBands>& midInputDb,
