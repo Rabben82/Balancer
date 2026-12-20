@@ -42,6 +42,8 @@ public:
 	{
 		std::array<float, numBands> stereoDb{};
 		std::array<float, numBands> widthDb{};
+		std::array<float, numBands> sideEnergyDb{};
+		bool hasSideEnergy = false;
 		std::array<float, spectralGroups> groupBin{};
 		std::array<float, spectralGroups> groupWeight{};
 		float groupSampleRate = 0.0f;
@@ -236,7 +238,9 @@ public:
 				const auto index = static_cast<size_t>(b);
 				snapshot.stereoDb[index] = persistedStereoDb[index].load(std::memory_order_relaxed);
 				snapshot.widthDb[index] = persistedWidthDb[index].load(std::memory_order_relaxed);
+				snapshot.sideEnergyDb[index] = persistedSideEnergyDb[index].load(std::memory_order_relaxed);
 			}
+			snapshot.hasSideEnergy = persistedHasSideEnergy.load(std::memory_order_relaxed);
 			snapshot.hasGroupWeights = persistedHasGroupWeights.load(std::memory_order_relaxed);
 			snapshot.groupSampleRate = persistedGroupSampleRate.load(std::memory_order_relaxed);
 			if (snapshot.hasGroupWeights)
@@ -268,7 +272,9 @@ public:
 			const auto index = static_cast<size_t>(band);
 			restoreStereoDb[index].store(profile.stereoDb[index], std::memory_order_relaxed);
 			restoreWidthDb[index].store(profile.widthDb[index], std::memory_order_relaxed);
+			restoreSideEnergyDb[index].store(profile.sideEnergyDb[index], std::memory_order_relaxed);
 		}
+		restoreHasSideEnergy.store(profile.hasSideEnergy, std::memory_order_relaxed);
 		restoreHasGroupWeights.store(profile.hasGroupWeights, std::memory_order_relaxed);
 		restoreGroupSampleRate.store(profile.groupSampleRate, std::memory_order_relaxed);
 		for (int group = 0; group < spectralGroups; ++group)
@@ -319,7 +325,9 @@ private:
 			const auto index = static_cast<size_t>(band);
 			profile.stereoDb[index] = restoreStereoDb[index].load(std::memory_order_relaxed);
 			profile.widthDb[index] = restoreWidthDb[index].load(std::memory_order_relaxed);
+			profile.sideEnergyDb[index] = restoreSideEnergyDb[index].load(std::memory_order_relaxed);
 		}
+		profile.hasSideEnergy = restoreHasSideEnergy.load(std::memory_order_relaxed);
 		profile.hasGroupWeights = restoreHasGroupWeights.load(std::memory_order_relaxed);
 		profile.groupSampleRate = restoreGroupSampleRate.load(std::memory_order_relaxed);
 		if (profile.hasGroupWeights)
@@ -355,7 +363,9 @@ private:
 			const auto index = static_cast<size_t>(band);
 			profile.stereoDb[index] = learnProfileStereoDb[index].load(std::memory_order_relaxed);
 			profile.widthDb[index] = learnProfileWidthDb[index].load(std::memory_order_relaxed);
+			profile.sideEnergyDb[index] = learnProfileSideEnergyDb[index].load(std::memory_order_relaxed);
 		}
+		profile.hasSideEnergy = learnProfileHasSideEnergy.load(std::memory_order_relaxed);
 		profile.hasGroupWeights = learnProfileHasGroupWeights.load(std::memory_order_relaxed);
 		profile.groupSampleRate = learnProfileSampleRate.load(std::memory_order_relaxed);
 		if (profile.hasGroupWeights)
@@ -454,7 +464,9 @@ private:
 			const auto index = static_cast<size_t>(band);
 			learnProfileStereoDb[index].store(profile.stereoDb[index], std::memory_order_relaxed);
 			learnProfileWidthDb[index].store(profile.widthDb[index], std::memory_order_relaxed);
+			learnProfileSideEnergyDb[index].store(profile.sideEnergyDb[index], std::memory_order_relaxed);
 		}
+		learnProfileHasSideEnergy.store(profile.hasSideEnergy, std::memory_order_relaxed);
 		learnProfileHasGroupWeights.store(profile.hasGroupWeights, std::memory_order_relaxed);
 		learnProfileValid.store(profile.isValid, std::memory_order_relaxed);
 		learnProfileSampleRate.store(profile.groupSampleRate, std::memory_order_relaxed);
@@ -584,7 +596,9 @@ private:
 			const auto index = static_cast<size_t>(band);
 			persistedStereoDb[index].store(profile.stereoDb[index], std::memory_order_relaxed);
 			persistedWidthDb[index].store(profile.widthDb[index], std::memory_order_relaxed);
+			persistedSideEnergyDb[index].store(profile.sideEnergyDb[index], std::memory_order_relaxed);
 		}
+		persistedHasSideEnergy.store(profile.hasSideEnergy, std::memory_order_relaxed);
 		persistedHasGroupWeights.store(profile.hasGroupWeights, std::memory_order_relaxed);
 		persistedGroupSampleRate.store(profile.groupSampleRate, std::memory_order_relaxed);
 		if (profile.hasGroupWeights)
@@ -721,6 +735,7 @@ private:
 
 		if (analyzedFrames > 0)
 		{
+			result.hasSideEnergy = true;
 			const double invFrames = 1.0 / static_cast<double>(analyzedFrames);
 			const double fftScale = 2.0 / static_cast<double>(fftSize);
 			const double scaleSq = fftScale * fftScale;
@@ -736,6 +751,8 @@ private:
 				result.stereoDb[static_cast<size_t>(b)] = static_cast<float>(10.0 * std::log10(avgStereo));
 				result.widthDb[static_cast<size_t>(b)] = juce::jlimit(-60.0f, 18.0f,
 					static_cast<float>(10.0 * std::log10(avgSide / avgMid)));
+				result.sideEnergyDb[static_cast<size_t>(b)] = static_cast<float>(
+					10.0 * std::log10(juce::jmax(1.0e-20, accumSidePower[static_cast<size_t>(b)] * invFrames * scaleSq)));
 				stereoSumDb += result.stereoDb[static_cast<size_t>(b)];
 			}
 
@@ -832,6 +849,8 @@ private:
 	uint32_t workerFinalizedEpoch = noEpoch;
 	std::array<std::atomic<float>, numBands> persistedStereoDb{};
 	std::array<std::atomic<float>, numBands> persistedWidthDb{};
+	std::array<std::atomic<float>, numBands> persistedSideEnergyDb{};
+	std::atomic<bool> persistedHasSideEnergy{ false };
 	std::array<std::atomic<float>, spectralGroups> persistedGroupBin{};
 	std::array<std::atomic<float>, spectralGroups> persistedGroupWeight{};
 	std::atomic<float> persistedGroupSampleRate{ 0.0f };
@@ -843,6 +862,8 @@ private:
 	std::atomic_flag restoreWriter = ATOMIC_FLAG_INIT;
 	std::array<std::atomic<float>, numBands> restoreStereoDb{};
 	std::array<std::atomic<float>, numBands> restoreWidthDb{};
+	std::array<std::atomic<float>, numBands> restoreSideEnergyDb{};
+	std::atomic<bool> restoreHasSideEnergy{ false };
 	std::array<std::atomic<float>, spectralGroups> restoreGroupBin{};
 	std::array<std::atomic<float>, spectralGroups> restoreGroupWeight{};
 	std::atomic<float> restoreGroupSampleRate{ 0.0f };
@@ -850,6 +871,8 @@ private:
 	std::atomic<bool> restoreProfileValid{ false };
 	std::array<std::atomic<float>, numBands> learnProfileStereoDb{};
 	std::array<std::atomic<float>, numBands> learnProfileWidthDb{};
+	std::array<std::atomic<float>, numBands> learnProfileSideEnergyDb{};
+	std::atomic<bool> learnProfileHasSideEnergy{ false };
 	std::array<std::atomic<float>, spectralGroups> learnProfileGroupBin{};
 	std::array<std::atomic<float>, spectralGroups> learnProfileGroupWeight{};
 	std::atomic<float> learnProfileSampleRate{ 0.0f };

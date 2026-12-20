@@ -26,6 +26,10 @@ private:
         ProbeTrigonometry probe{};
     };
 
+    static constexpr int stereoShapes = 10;
+    static constexpr int stereoParameters = stereoShapes + 1;
+    using StereoGains = std::array<float, stereoParameters>;
+
     // Allocation-free biquad. Coefficients and filter state live in fixed storage.
     class Biquad
     {
@@ -210,7 +214,6 @@ public:
             appliedDb[index] = diagnosticAppliedStereoResponseDb[index].load(std::memory_order_relaxed);
         }
     }
-
     // One coherent control update for one band. Every field in a snapshot comes
     // from the same Track control step; updateStamp identifies that step.
     struct TrackBandDiagnostics
@@ -331,26 +334,38 @@ public:
             sine = static_cast<float>(std::sin(omega));
         };
 
-        // Broad, overlapping shelves provide a stable and clearly audible
-        // low/high frequency width contour without cascading 32 narrow Side EQs.
-        makeOmega(280.0, sideLowCosOmega, sideLowSinOmega);
-        makeOmega(5200.0, sideHighCosOmega, sideHighSinOmega);
-
-        // Precompute the actual +1 dB shelf response at every analysis-band center.
-        // The fit below therefore accounts for the overlap between the two shelves.
-        Biquad unitLowShelf;
-        Biquad unitHighShelf;
-        unitLowShelf.setLowShelf(sideLowCosOmega, sideLowSinOmega, 0.707f, 1.0f);
-        unitHighShelf.setHighShelf(sideHighCosOmega, sideHighSinOmega, 0.707f, 1.0f);
-        for (int b = 0; b < numBands; ++b)
+        // Two endpoint shelves and eight broad peaks, fitted jointly on the
+        // control thread; the audio thread only follows their smoothed gains.
+        for (int shape = 0; shape < stereoShapes; ++shape)
         {
-            const auto idx = static_cast<size_t>(b);
-            const double safeFrequency = juce::jlimit(
-                10.0, sampleRate * 0.45, static_cast<double>(centerFreqs[idx]));
-            const double omega = 2.0 * juce::MathConstants<double>::pi *
-                safeFrequency / sampleRate;
-            lowShelfBasisDb[idx] = unitLowShelf.getMagnitudeDb(static_cast<float>(omega));
-            highShelfBasisDb[idx] = unitHighShelf.getMagnitudeDb(static_cast<float>(omega));
+            // Subdivide only the first two intervals of the existing generic
+            // log grid: deep-bass and upper-bass width need independent shapes.
+            const double position = shape < 5 ? shape * 0.5 : shape - 2.0;
+            const double frequency = 40.0 * std::pow(400.0, position / 7.0);
+            makeOmega(frequency, stereoCos[static_cast<size_t>(shape)], stereoSin[static_cast<size_t>(shape)]);
+        }
+        stereoSmoothingAlpha = static_cast<float>(1.0 - std::exp(-64.0 / (sampleRate * 0.020)));
+        stereoBroadbandGain.reset(sampleRate, 0.020);
+        for (size_t i = 0; i < stereoSummaryProbes.size(); ++i)
+        {
+            const double frequency = juce::jmin(i == 0 ? 80.0 : 8000.0, sampleRate * 0.49);
+            const double omega = juce::MathConstants<double>::twoPi * frequency / sampleRate;
+            stereoSummaryProbes[i] = { static_cast<float>(std::cos(omega)), static_cast<float>(std::sin(omega)),
+                static_cast<float>(std::cos(2.0 * omega)), static_cast<float>(std::sin(2.0 * omega)) };
+        }
+        for (int band = 0; band < numBands; ++band)
+        {
+            const auto b = static_cast<size_t>(band);
+            const double lower = band == 0 ? 1.0 : std::sqrt(centerFreqs[b - 1] * centerFreqs[b]);
+            const double upper = band == numBands - 1 ? sampleRate * 0.499999
+                : std::sqrt(centerFreqs[b] * centerFreqs[b + 1]);
+            const std::array<double, 3> frequencies{ lower, centerFreqs[b], upper };
+            for (size_t node = 0; node < frequencies.size(); ++node)
+            {
+                const double omega = juce::MathConstants<double>::twoPi * frequencies[node] / sampleRate;
+                stereoLimitProbes[b * 3 + node] = { static_cast<float>(std::cos(omega)), static_cast<float>(std::sin(omega)),
+                    static_cast<float>(std::cos(2.0 * omega)), static_cast<float>(std::sin(2.0 * omega)) };
+            }
         }
 
         // Analysis-only band-pass filters around 110 Hz and 8 kHz.
@@ -396,6 +411,15 @@ public:
 
         sideLowShelf.reset();
         sideHighShelf.reset();
+        for (auto& filter : stereoPeakFilters) filter.reset();
+        stereoTargetGains.fill(0.0f);
+        stereoSmoothedGains.fill(0.0f);
+        stereoAudioSummary.fill(0.0f);
+        stereoBroadbandGain.setCurrentAndTargetValue(1.0f);
+        stereoAudioBroadbandDb = 0.0f;
+        stereoAudioInitialised = false;
+        stereoSolverRevision = ~uint64_t{};
+        stereoPublishedSettled.store(false, std::memory_order_relaxed);
         lowBandInputMonitor.reset();
         lowBandOutputMonitor.reset();
         highBandInputMonitor.reset();
@@ -478,25 +502,17 @@ public:
         const float matchScale = juce::jlimit(0.0f, 1.0f, matchAmountPct * 0.01f);
         // Track and Master use the same established square-root response:
         // 25% -> 50%, 50% -> 70.7%, 75% -> 86.6%, 100% -> 100%.
-        const float stereoInput = juce::jlimit(0.0f, 1.0f, stereoMatchPct * 0.01f);
-        const float stereoScale = std::sqrt(stereoInput);
 
         publishTrackContext(learnedProfile, targetProfile, matchAmountPct,
                             isMasterMode, profileIndex, learnInProgress);
+        publishStereoContext(learnedProfile, targetProfile, stereoMatchPct, learnInProgress);
+        loadStereoTargets();
         const int measurementProfile = juce::jmax(0, profileIndex);
         tonalMeasurement->beginBlock(targetProfile.targetStereoDb, true,
                                      isMasterMode ? -1 - measurementProfile : measurementProfile);
 
         if (!isMasterMode)
             loadTrackTargetSnapshot();
-
-        // Least-squares fit of the complete learned width-difference curve
-        // to the actual low/high shelf response curves.
-        double sumLowLow = 0.0;
-        double sumLowHigh = 0.0;
-        double sumHighHigh = 0.0;
-        double sumLowTarget = 0.0;
-        double sumHighTarget = 0.0;
 
         for (int b = 0; b < numBands; ++b)
         {
@@ -531,32 +547,6 @@ public:
                     }
                 }
 
-                // Compare the frequency-dependent Side/Mid ratio, not the
-                // absolute Side level. The common Mid normalization cancels out.
-                const float learnedWidthDb = juce::jlimit(-120.0f, 18.0f, learnedProfile.widthDb[idx]);
-                const float targetWidthDb = juce::jlimit(-60.0f, 18.0f, targetProfile.targetWidthDb[idx]);
-                const float widthDifferenceDb = juce::jlimit(
-                    -24.0f, 18.0f, targetWidthDb - learnedWidthDb);
-
-                // Do not boost an effectively absent Side signal: EQ cannot
-                // create genuine stereo information from a mono band.
-                // Reductions remain valid and can make an already-wide band narrower.
-                constexpr float minimumSideForBoostDb = -75.0f;
-                const bool canBoostSide = learnedWidthDb > minimumSideForBoostDb;
-                const bool includeWidthCorrection = canBoostSide || widthDifferenceDb < 0.0f;
-
-                if (includeWidthCorrection)
-                {
-                    // Fit this band to both shelf response curves. This avoids
-                    // treating the two overlapping shelves as independent bands.
-                    const double lowBasis = lowShelfBasisDb[idx];
-                    const double highBasis = highShelfBasisDb[idx];
-                    sumLowLow += lowBasis * lowBasis;
-                    sumLowHigh += lowBasis * highBasis;
-                    sumHighHigh += highBasis * highBasis;
-                    sumLowTarget += lowBasis * widthDifferenceDb;
-                    sumHighTarget += highBasis * widthDifferenceDb;
-                }
             }
 
             targetStereoGainDb[idx] = isMasterMode ? targetStereo : targetStereoGainDb[idx];
@@ -564,25 +554,10 @@ public:
                 diagnosticRequestedStereoGainDb[idx].store(targetStereo, std::memory_order_relaxed);
         }
 
-        // Solve the 2x2 least-squares system:
-        // lowGain * lowShelfResponse + highGain * highShelfResponse ~= learned width delta.
-        const double determinant = sumLowLow * sumHighHigh - sumLowHigh * sumLowHigh;
-        double fittedLowGainDb = 0.0;
-        double fittedHighGainDb = 0.0;
-
-        if (determinant > 1.0e-9)
-        {
-            fittedLowGainDb = (sumLowTarget * sumHighHigh - sumHighTarget * sumLowHigh) / determinant;
-            fittedHighGainDb = (sumHighTarget * sumLowLow - sumLowTarget * sumLowHigh) / determinant;
-        }
-
-        // Stereo Match controls the fitted correction independently of Match Amount.
-        targetSideLowGainDb = juce::jlimit(-18.0, 12.0, fittedLowGainDb) * stereoScale;
-        targetSideHighGainDb = juce::jlimit(-12.0, 12.0, fittedHighGainDb) * stereoScale;
 
         // Atomic diagnostic snapshot for safe UI reads from the audio thread.
-        diagnosticLowCorrectionDb.store(targetSideLowGainDb, std::memory_order_relaxed);
-        diagnosticHighCorrectionDb.store(targetSideHighGainDb, std::memory_order_relaxed);
+        diagnosticLowCorrectionDb.store(stereoAudioSummary[0], std::memory_order_relaxed);
+        diagnosticHighCorrectionDb.store(stereoAudioSummary[1], std::memory_order_relaxed);
         diagnosticLearnedProfileValid.store(learnedProfile.isValid, std::memory_order_relaxed);
 
         smoothedTiltDb.setTargetValue(juce::jlimit(-6.0f, 6.0f, tiltDb));
@@ -656,11 +631,15 @@ public:
                 highBandInputPower += static_cast<double>(highBandInput) * highBandInput;
 
                 side = sideLowShelf.processSample(side);
+                for (size_t filter = 0; filter < stereoPeakFilters.size(); ++filter)
+                    if (stereoShapeActive(static_cast<int>(filter) + 1))
+                        side = stereoPeakFilters[filter].processSample(side);
                 sideAfterLowPower += static_cast<double>(side) * side;
                 side = sideHighShelf.processSample(side);
+                side *= stereoBroadbandGain.getNextValue();
                 sideAfterHighPower += static_cast<double>(side) * side;
 
-                // Measure Side after both Stereo Match shelves, before optional Tilt.
+                // Measure Side after the complete Stereo Match chain, before optional Tilt.
                 for (int band = 0; band < numDiagnosticBands; ++band)
                 {
                     const auto index = static_cast<size_t>(band);
@@ -793,6 +772,7 @@ private:
     {
         bool needsPeriodicControl = false;
         uint64_t processedRevision = ~uint64_t{};
+        uint64_t processedStereoRevision = ~uint64_t{};
         while (!threadShouldExit())
         {
             controlWakeEvent.wait(needsPeriodicControl ? 2 : 40);
@@ -800,13 +780,390 @@ private:
                 break;
 
             const auto revision = trackContextRevision.load(std::memory_order_acquire);
+            const auto stereoRevision = stereoContextRevision.load(std::memory_order_acquire);
             if (needsPeriodicControl || revision != processedRevision
+                || stereoRevision != processedStereoRevision
                 || trackDiagnosticsClearRequested.load(std::memory_order_acquire))
             {
-                needsPeriodicControl = computeTrackControlStep();
+                const bool trackPending = computeTrackControlStep();
+                const bool stereoPending = computeStereoControlStep();
+                needsPeriodicControl = trackPending || stereoPending;
                 processedRevision = revision;
+                processedStereoRevision = stereoRevision;
             }
         }
+    }
+
+    void setStereoShape(Biquad& filter, int shape, float gain) const noexcept
+    {
+        const auto i = static_cast<size_t>(shape);
+        if (shape == 0) filter.setLowShelf(stereoCos[i], stereoSin[i], 0.707f, gain);
+        else if (shape == stereoShapes - 1) filter.setHighShelf(stereoCos[i], stereoSin[i], 0.707f, gain);
+        else filter.setPeak(stereoCos[i], stereoSin[i], 0.70f, gain);
+    }
+
+    void stereoResponse(const StereoGains& gains, std::array<float, numBands>& response) const noexcept
+    {
+        response.fill(gains.back());
+        for (int shape = 0; shape < stereoShapes; ++shape)
+        {
+            Biquad filter;
+            setStereoShape(filter, shape, gains[static_cast<size_t>(shape)]);
+            for (size_t band = 0; band < response.size(); ++band)
+                response[band] += filter.getMagnitudeDb(responseProbe[band]);
+        }
+    }
+
+    void publishStereoContext(const AudioAnalyzer::SpectralProfile& learned,
+                              const ProfileManager::ReferenceProfile& reference,
+                              float amount, bool learning) noexcept
+    {
+        amount = std::isfinite(amount) ? juce::jlimit(0.0f, 100.0f, amount) : 0.0f;
+        if (stereoAudioInitialised && stereoAudioAmount == amount && stereoAudioLearning == learning
+            && stereoAudioValid == learned.isValid && stereoAudioProfileRevision == learned.revision
+            && stereoAudioHasEnergy == learned.hasSideEnergy
+            && sameStereoArray(stereoAudioWidth, learned.widthDb)
+            && sameStereoArray(stereoAudioReference, reference.targetWidthDb)
+            && sameStereoArray(stereoAudioEnergy, learned.sideEnergyDb)
+            && sameStereoArray(stereoAudioShape, learned.stereoDb))
+            return;
+        const auto sequence = beginSeqWrite(stereoContextSequence);
+        for (size_t band = 0; band < learned.widthDb.size(); ++band)
+        {
+            stereoLearnedWidth[band].store(learned.widthDb[band], std::memory_order_relaxed);
+            stereoReferenceWidth[band].store(reference.targetWidthDb[band], std::memory_order_relaxed);
+            stereoSideEnergy[band].store(learned.sideEnergyDb[band], std::memory_order_relaxed);
+            stereoSourceShape[band].store(learned.stereoDb[band], std::memory_order_relaxed);
+        }
+        stereoContextValid.store(learned.isValid, std::memory_order_relaxed);
+        stereoContextLearning.store(learning, std::memory_order_relaxed);
+        stereoContextHasEnergy.store(learned.hasSideEnergy, std::memory_order_relaxed);
+        stereoContextAmount.store(amount, std::memory_order_relaxed);
+        stereoContextRevision.fetch_add(1u, std::memory_order_relaxed);
+        endSeqWrite(stereoContextSequence, sequence);
+        stereoAudioInitialised = true;
+        stereoAudioWidth = learned.widthDb;
+        stereoAudioReference = reference.targetWidthDb;
+        stereoAudioEnergy = learned.sideEnergyDb;
+        stereoAudioShape = learned.stereoDb;
+        stereoAudioHasEnergy = learned.hasSideEnergy;
+        stereoAudioProfileRevision = learned.revision;
+        stereoAudioAmount = amount;
+        stereoAudioLearning = learning;
+        stereoAudioValid = learned.isValid;
+        if (!learned.isValid || amount <= 0.0f)
+        {
+            stereoTargetGains.fill(0.0f);
+            stereoAudioSummary.fill(0.0f);
+        }
+    }
+
+    static bool sameStereoArray(const std::array<float, numBands>& left,
+                                const std::array<float, numBands>& right) noexcept
+    {
+        for (size_t b = 0; b < left.size(); ++b)
+            if (left[b] != right[b] && (std::isfinite(left[b]) || std::isfinite(right[b])))
+                return false;
+        return true;
+    }
+
+    void loadStereoTargets() noexcept
+    {
+        const auto before = stereoTargetSequence.load(std::memory_order_acquire);
+        if ((before & 1u) != 0u) return;
+        StereoGains gains{};
+        for (size_t i = 0; i < gains.size(); ++i)
+            gains[i] = stereoPublishedGains[i].load(std::memory_order_relaxed);
+        const auto revision = stereoPublishedRevision.load(std::memory_order_relaxed);
+        const std::array<float, 2> summary{ stereoPublishedSummary[0].load(std::memory_order_relaxed),
+            stereoPublishedSummary[1].load(std::memory_order_relaxed) };
+        if (endSeqRead(stereoTargetSequence, before)
+            && revision == stereoContextRevision.load(std::memory_order_relaxed))
+        {
+            stereoTargetGains = gains;
+            stereoAudioSummary = summary;
+        }
+        if (stereoAudioBroadbandDb != stereoTargetGains.back())
+        {
+            stereoAudioBroadbandDb = stereoTargetGains.back();
+            stereoBroadbandGain.setTargetValue(juce::Decibels::decibelsToGain(stereoAudioBroadbandDb));
+        }
+        targetSideLowGainDb = stereoTargetGains.front();
+        targetSideHighGainDb = stereoTargetGains[stereoShapes - 1];
+    }
+
+    double stereoObjective(const StereoGains& gains, const std::array<float, numBands>& response) const noexcept
+    {
+        double objective = 0.0;
+        for (size_t b = 0; b < response.size(); ++b)
+        {
+            const double error = response[b] - stereoDesired[b];
+            objective += stereoWeights[b] * error * error;
+            const double above = juce::jmax(0.0f, response[b] - stereoUpper[b]);
+            const double below = juce::jmax(0.0f, -18.0f - response[b]);
+            objective += 100.0 * (above * above + below * below);
+            if (b > 0)
+            {
+                const double difference = response[b] - response[b - 1];
+                objective += 0.30 * difference * difference;
+            }
+        }
+        int previousShape = -1;
+        for (size_t i = 0; i < gains.size(); ++i)
+        {
+            if (i < stereoShapes && !stereoShapeActive(static_cast<int>(i))) continue;
+            objective += 0.025 * gains[i] * gains[i];
+            if (previousShape >= 0 && i < stereoShapes)
+            {
+                const double difference = gains[i] - gains[static_cast<size_t>(previousShape)];
+                objective += 0.15 * difference * difference;
+            }
+            previousShape = static_cast<int>(i);
+        }
+        return objective;
+    }
+
+    bool stereoShapeActive(int shape) const noexcept
+    {
+        juce::ignoreUnused(shape);
+#if defined(BALANCER_ENABLE_TRACK_CUT_TEST_HOOK)
+        if (testStereoVariant < 2 && (shape == 1 || shape == 3)) return false;
+#endif
+        return true;
+    }
+
+    static std::array<float, numBands> stereoReliabilityWeights(
+        const std::array<float, numBands>& source, const std::array<float, numBands>& width,
+        const std::array<float, numBands>& sideEnergy, bool hasSideEnergy) noexcept
+    {
+        std::array<float, numBands> weights{};
+        float strongestSource = -200.0f, strongestSide = -200.0f;
+        for (size_t b = 0; b < source.size(); ++b)
+        {
+            if (std::isfinite(source[b])) strongestSource = juce::jmax(strongestSource, source[b]);
+            if (hasSideEnergy && std::isfinite(sideEnergy[b]))
+                strongestSide = juce::jmax(strongestSide, sideEnergy[b]);
+        }
+        double total = 0.0;
+        for (size_t b = 0; b < source.size(); ++b)
+        {
+            if (!std::isfinite(source[b]) || !std::isfinite(width[b])
+                || source[b] <= strongestSource - 40.0f) continue;
+            const float sourceWeight = std::pow(10.0f, (source[b] - strongestSource) / 20.0f);
+            const bool reliableSide = hasSideEnergy && std::isfinite(sideEnergy[b])
+                && sideEnergy[b] > -100.0f && width[b] > -50.0f;
+            const float sideWeight = reliableSide
+                ? std::pow(10.0f, (sideEnergy[b] - strongestSide) / 20.0f) : 0.0f;
+            weights[b] = !hasSideEnergy && width[b] > -50.0f
+                ? sourceWeight * 0.02f : juce::jmin(sourceWeight, sideWeight);
+            total += weights[b];
+        }
+        // Keep the existing regularisation scale while downweighting weak
+        // bands continuously; no energy is invented for unreliable Side.
+        if (total > 1.0e-12)
+            for (auto& weight : weights) weight *= static_cast<float>(numBands / total);
+        return weights;
+    }
+
+    void constrainStereoSolution(StereoGains& gains) const noexcept
+    {
+        if (std::all_of(gains.begin(), gains.end(), [](float gain) { return gain == 0.0f; })) return;
+        // A broadband offset enforces conservative band limits without trying
+        // to create Side energy in missing/weak bands.
+        for (int attempt = 0; attempt < 12; ++attempt)
+        {
+            std::array<float, numBands * 3> response{};
+            response.fill(gains.back());
+            for (int shape = 0; shape < stereoShapes; ++shape)
+            {
+                Biquad filter;
+                setStereoShape(filter, shape, gains[static_cast<size_t>(shape)]);
+                for (size_t node = 0; node < response.size(); ++node)
+                    response[node] += filter.getMagnitudeDb(stereoLimitProbes[node]);
+            }
+            float lower = -18.0f - gains.back(), upper = 12.0f - gains.back();
+            for (size_t node = 0; node < response.size(); ++node)
+            {
+                const size_t b = node / 3;
+                float maximum = stereoUpper[b];
+                if (node % 3 == 0 && b > 0) maximum = juce::jmin(maximum, stereoUpper[b - 1]);
+                if (node % 3 == 2 && b + 1 < numBands) maximum = juce::jmin(maximum, stereoUpper[b + 1]);
+                if (maximum == 0.0f) maximum = -0.025f;
+                lower = juce::jmax(lower, -18.0f - response[node]);
+                upper = juce::jmin(upper, maximum - response[node]);
+            }
+            if (lower <= upper)
+            {
+                gains.back() += juce::jlimit(lower, upper, 0.0f);
+                return;
+            }
+            for (int shape = 0; shape < stereoShapes; ++shape)
+                gains[static_cast<size_t>(shape)] *= 0.5f;
+        }
+        gains.fill(0.0f);
+    }
+
+    bool computeStereoControlStep()
+    {
+        std::array<float, numBands> width{}, reference{}, energy{}, source{};
+        const auto before = stereoContextSequence.load(std::memory_order_acquire);
+        if ((before & 1u) != 0u) return true;
+        const auto revision = stereoContextRevision.load(std::memory_order_relaxed);
+        for (size_t b = 0; b < width.size(); ++b)
+        {
+            width[b] = stereoLearnedWidth[b].load(std::memory_order_relaxed);
+            reference[b] = stereoReferenceWidth[b].load(std::memory_order_relaxed);
+            energy[b] = stereoSideEnergy[b].load(std::memory_order_relaxed);
+            source[b] = stereoSourceShape[b].load(std::memory_order_relaxed);
+        }
+        const bool valid = stereoContextValid.load(std::memory_order_relaxed);
+        const bool learning = stereoContextLearning.load(std::memory_order_relaxed);
+        const bool hasEnergy = stereoContextHasEnergy.load(std::memory_order_relaxed);
+        const float amount = stereoContextAmount.load(std::memory_order_relaxed);
+        if (!endSeqRead(stereoContextSequence, before)) return true;
+        if (learning) return false;
+        if (stereoSolverRevision == revision && stereoSolutionPublished) return false;
+        if (stereoSolverRevision != revision)
+        {
+            const float scale = std::sqrt(juce::jlimit(0.0f, 1.0f, amount * 0.01f));
+            const bool sameProfile = stereoSolverRevision != ~uint64_t{} && valid == stereoSolverValid
+                && hasEnergy == stereoSolverHasEnergy
+                && sameStereoArray(width, stereoSolverWidth) && sameStereoArray(reference, stereoSolverReference)
+                && sameStereoArray(energy, stereoSolverEnergy) && sameStereoArray(source, stereoSolverSource);
+            if (sameProfile && scale > 0.0f && stereoSolverScale > 0.0f)
+            {
+                // Amount automation follows the existing solution immediately,
+                // rather than restarting from silence on every audio block.
+                const float ratio = scale / stereoSolverScale;
+                for (size_t i = 0; i < stereoSolverGains.size(); ++i)
+                {
+                    stereoSolverGains[i] = juce::jlimit(i == stereoShapes ? -18.0f : -12.0f, 12.0f,
+                        stereoSolverGains[i] * ratio);
+                    if (i > 0 && i < stereoShapes && stereoShapeActive(static_cast<int>(i)))
+                    {
+                        int previous = static_cast<int>(i) - 1;
+                        while (previous >= 0 && !stereoShapeActive(previous)) --previous;
+                        if (previous >= 0) stereoSolverGains[i] = juce::jlimit(stereoSolverGains[static_cast<size_t>(previous)] - 6.0f,
+                            stereoSolverGains[static_cast<size_t>(previous)] + 6.0f, stereoSolverGains[i]);
+                    }
+                }
+            }
+            else stereoSolverGains.fill(0.0f);
+            stereoSolverScale = scale;
+            stereoSolverWidth = width; stereoSolverReference = reference;
+            stereoSolverEnergy = energy; stereoSolverSource = source;
+            stereoSolverValid = valid; stereoSolverHasEnergy = hasEnergy;
+            stereoSolutionPublished = false;
+            stereoSolverRevision = revision;
+            stereoSolverStep = valid && amount > 0.0f ? 2.0f : 0.0f;
+            stereoSolverCursor = 0;
+            stereoSolverCoordinates = 0;
+            stereoSweepImproved = false;
+            stereoResponse(stereoSolverGains, stereoSolverResponse);
+            float strongest = -200.0f;
+            for (const auto value : source) if (std::isfinite(value)) strongest = juce::jmax(strongest, value);
+            for (size_t b = 0; b < width.size(); ++b)
+            {
+                const bool finite = valid && std::isfinite(width[b]) && std::isfinite(reference[b])
+                    && std::isfinite(source[b]);
+                const bool audible = finite && source[b] > strongest - 40.0f;
+                const bool canBoost = audible && hasEnergy && std::isfinite(energy[b])
+                    && energy[b] > -100.0f && width[b] > -50.0f;
+                stereoUpper[b] = canBoost ? juce::jlimit(0.0f, 12.0f, -width[b]) : 0.0f;
+                stereoWeights[b] = audible ? 1.0f : 0.0f;
+                stereoDesired[b] = finite ? juce::jlimit(-18.0f, stereoUpper[b], reference[b] - width[b]) * scale : 0.0f;
+            }
+            bool energyWeighted = true;
+#if defined(BALANCER_ENABLE_TRACK_CUT_TEST_HOOK)
+            energyWeighted = testStereoVariant != 0;
+#endif
+            if (energyWeighted)
+            {
+                const auto weights = stereoReliabilityWeights(source, width, energy, hasEnergy);
+                for (size_t b = 0; b < weights.size(); ++b) stereoWeights[b] *= weights[b];
+            }
+        }
+        if (stereoSolverStep >= 0.015625f)
+        {
+            // Eight bounded coordinates per control tick; no work is scheduled
+            // from the audio thread and unchanged solutions remain asleep.
+            for (int budget = 0; budget < 8 && stereoSolverStep >= 0.015625f; ++budget)
+            {
+                auto selectedResponse = stereoSolverResponse;
+                double best = stereoObjective(stereoSolverGains, stereoSolverResponse);
+                StereoGains selected = stereoSolverGains;
+                const auto i = static_cast<size_t>(stereoSolverCursor);
+                int previous = stereoSolverCursor - 1, next = stereoSolverCursor + 1;
+                while (previous >= 0 && !stereoShapeActive(previous)) --previous;
+                while (next < stereoShapes && !stereoShapeActive(next)) ++next;
+                Biquad current;
+                if (i != stereoShapes) setStereoShape(current, stereoSolverCursor, stereoSolverGains[i]);
+                for (const float direction : { -1.0f, 1.0f })
+                {
+                    if (i < stereoShapes && !stereoShapeActive(stereoSolverCursor)) continue;
+                    auto candidate = stereoSolverGains;
+                    candidate[i] = juce::jlimit(i == stereoShapes ? -18.0f : -12.0f, 12.0f,
+                        candidate[i] + direction * stereoSolverStep);
+                    if (i < stereoShapes
+                        && ((previous >= 0 && std::abs(candidate[i] - candidate[static_cast<size_t>(previous)]) > 6.0f)
+                            || (next < stereoShapes && std::abs(candidate[i] - candidate[static_cast<size_t>(next)]) > 6.0f)))
+                        continue;
+                    auto response = stereoSolverResponse;
+                    if (i == stereoShapes)
+                        for (auto& value : response) value += candidate[i] - stereoSolverGains[i];
+                    else
+                    {
+                        Biquad changed;
+                        setStereoShape(changed, stereoSolverCursor, candidate[i]);
+                        for (size_t b = 0; b < response.size(); ++b)
+                            response[b] += changed.getMagnitudeDb(responseProbe[b]) - current.getMagnitudeDb(responseProbe[b]);
+                    }
+                    const double objective = stereoObjective(candidate, response);
+                    if (objective + 1.0e-7 < best) { best = objective; selected = candidate; selectedResponse = response; }
+                }
+                if (selected != stereoSolverGains) stereoSweepImproved = true;
+                stereoSolverGains = selected;
+                stereoSolverResponse = selectedResponse;
+                if (++stereoSolverCoordinates >= 4096) stereoSolverStep = 0.0f;
+                if (++stereoSolverCursor == stereoParameters)
+                {
+                    stereoSolverCursor = 0;
+                    if (!stereoSweepImproved) stereoSolverStep *= 0.5f;
+                    stereoSweepImproved = false;
+                }
+            }
+            if (stereoSolverStep >= 0.015625f)
+            {
+                if (stereoSolverCursor == 0 || stereoSolverCoordinates == 8) publishStereoSolution(revision);
+                return true;
+            }
+        }
+        if (!publishStereoSolution(revision)) return true;
+        stereoSolutionPublished = true;
+        return false;
+    }
+
+    bool publishStereoSolution(uint64_t revision)
+    {
+        if (revision != stereoContextRevision.load(std::memory_order_acquire)) return false;
+        auto gains = stereoSolverGains;
+        constrainStereoSolution(gains);
+        if (revision != stereoContextRevision.load(std::memory_order_acquire)) return false;
+        std::array<float, 2> summary{ gains.back(), gains.back() };
+        for (int shape = 0; shape < stereoShapes; ++shape)
+        {
+            Biquad filter;
+            setStereoShape(filter, shape, gains[static_cast<size_t>(shape)]);
+            for (size_t i = 0; i < summary.size(); ++i) summary[i] += filter.getMagnitudeDb(stereoSummaryProbes[i]);
+        }
+        const auto sequence = beginSeqWrite(stereoTargetSequence);
+        for (size_t i = 0; i < gains.size(); ++i)
+            stereoPublishedGains[i].store(gains[i], std::memory_order_relaxed);
+        for (size_t i = 0; i < summary.size(); ++i) stereoPublishedSummary[i].store(summary[i], std::memory_order_relaxed);
+        stereoPublishedRevision.store(revision, std::memory_order_relaxed);
+        stereoPublishedSettled.store(stereoSolverStep < 0.015625f, std::memory_order_relaxed);
+        endSeqWrite(stereoTargetSequence, sequence);
+        return true;
     }
 
     static bool arraysEqual(const std::array<float, numBands>& left,
@@ -2044,25 +2401,23 @@ private:
             endSeqWrite(appliedGainSequence, appliedSequence);
         }
 
-        const float previousLow = smoothedSideLowGainDb;
-        const float previousHigh = smoothedSideHighGainDb;
-        if (immediate)
+        for (int shape = 0; shape < stereoShapes; ++shape)
         {
-            smoothedSideLowGainDb = targetSideLowGainDb;
-            smoothedSideHighGainDb = targetSideHighGainDb;
+            const auto i = static_cast<size_t>(shape);
+            const float previous = stereoSmoothedGains[i];
+            const float target = stereoTargetGains[i];
+            float gain = immediate ? target : previous + stereoSmoothingAlpha * (target - previous);
+            if (std::abs(gain - target) < 0.0001f) gain = target;
+            stereoSmoothedGains[i] = gain;
+            if (forceCoefficients || previous != gain)
+            {
+                if (shape == 0) setStereoShape(sideLowShelf, shape, gain);
+                else if (shape == stereoShapes - 1) setStereoShape(sideHighShelf, shape, gain);
+                else setStereoShape(stereoPeakFilters[i - 1], shape, gain);
+            }
         }
-        else
-        {
-            smoothedSideLowGainDb += coeffSmoothingAlpha *
-                (targetSideLowGainDb - smoothedSideLowGainDb);
-            smoothedSideHighGainDb += coeffSmoothingAlpha *
-                (targetSideHighGainDb - smoothedSideHighGainDb);
-        }
-
-        if (forceCoefficients || previousLow != smoothedSideLowGainDb)
-            sideLowShelf.setLowShelf(sideLowCosOmega, sideLowSinOmega, 0.707f, smoothedSideLowGainDb);
-        if (forceCoefficients || previousHigh != smoothedSideHighGainDb)
-            sideHighShelf.setHighShelf(sideHighCosOmega, sideHighSinOmega, 0.707f, smoothedSideHighGainDb);
+        smoothedSideLowGainDb = stereoSmoothedGains.front();
+        smoothedSideHighGainDb = stereoSmoothedGains[stereoShapes - 1];
 
         const float previousTilt = currentTiltDb;
         currentTiltDb = immediate ? smoothedTiltDb.getTargetValue() : smoothedTiltDb.skip(64);
@@ -2083,14 +2438,41 @@ private:
     float coeffSmoothingAlpha = 0.18f;
     float currentTiltDb = 0.0f;
 
+    std::array<float, stereoShapes> stereoCos{}, stereoSin{};
+    std::array<ProbeTrigonometry, numBands * 3> stereoLimitProbes{};
+    std::array<ProbeTrigonometry, 2> stereoSummaryProbes{};
+    std::array<std::atomic<float>, 2> stereoPublishedSummary{};
+    std::array<float, 2> stereoAudioSummary{};
+    float stereoSmoothingAlpha = 0.0f;
+    float stereoAudioBroadbandDb = 0.0f;
+    StereoGains stereoTargetGains{}, stereoSmoothedGains{};
+    juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> stereoBroadbandGain;
+    std::array<Biquad, stereoShapes - 2> stereoPeakFilters{};
+    std::atomic<uint64_t> stereoContextSequence{ 0 }, stereoContextRevision{ 0 };
+    std::atomic<uint64_t> stereoTargetSequence{ 0 }, stereoPublishedRevision{ ~uint64_t{} };
+    std::atomic<bool> stereoPublishedSettled{ false };
+    std::array<std::atomic<float>, numBands> stereoLearnedWidth{}, stereoReferenceWidth{}, stereoSideEnergy{}, stereoSourceShape{};
+    std::array<std::atomic<float>, stereoParameters> stereoPublishedGains{};
+    std::atomic<bool> stereoContextValid{ false }, stereoContextLearning{ false }, stereoContextHasEnergy{ false };
+    std::atomic<float> stereoContextAmount{ 0 };
+    bool stereoAudioInitialised = false, stereoAudioLearning = false, stereoAudioValid = false, stereoAudioHasEnergy = false;
+    uint64_t stereoAudioProfileRevision = 0, stereoSolverRevision = ~uint64_t{};
+    float stereoAudioAmount = -1.0f, stereoSolverStep = 0.0f;
+    int stereoSolverCursor = 0;
+    int stereoSolverCoordinates = 0;
+    bool stereoSweepImproved = false;
+    bool stereoSolutionPublished = false;
+    std::array<float, numBands> stereoAudioWidth{}, stereoAudioReference{}, stereoAudioEnergy{}, stereoAudioShape{};
+    std::array<float, numBands> stereoDesired{}, stereoWeights{}, stereoUpper{}, stereoSolverResponse{};
+    std::array<float, numBands> stereoSolverWidth{}, stereoSolverReference{}, stereoSolverEnergy{}, stereoSolverSource{};
+    bool stereoSolverValid = false, stereoSolverHasEnergy = false;
+    float stereoSolverScale = 0.0f;
+    StereoGains stereoSolverGains{};
+
     std::array<float, numBands> centerFreqs{};
     std::array<float, numBands> bandCosOmega{};
     std::array<float, numBands> bandSinOmega{};
     std::array<ProbeTrigonometry, numBands> responseProbe{};
-    std::array<float, numBands> lowShelfBasisDb{};
-    std::array<float, numBands> highShelfBasisDb{};
-    float sideLowCosOmega = 0.0f, sideLowSinOmega = 0.0f;
-    float sideHighCosOmega = 0.0f, sideHighSinOmega = 0.0f;
     float tiltLowCosOmega = 0.0f, tiltLowSinOmega = 0.0f;
     float tiltHighCosOmega = 0.0f, tiltHighSinOmega = 0.0f;
 
@@ -2145,6 +2527,7 @@ private:
     std::array<float, numBands> jointSolverGains{};
 #if defined(BALANCER_ENABLE_TRACK_CUT_TEST_HOOK)
     bool testRelaxHighBandCut = false;
+    int testStereoVariant = 2;
 #endif
     uint64_t controlStateEpoch = 0u;
     uint64_t controlStateRevision = 0u;

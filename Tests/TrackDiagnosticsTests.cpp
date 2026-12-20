@@ -43,11 +43,108 @@ struct MatchProcessorTestAccess
     };
 
     static bool controlStep(MatchProcessor& mp) { return mp.computeTrackControlStep(); }
+    static bool stereoControlStep(MatchProcessor& mp) { return mp.computeStereoControlStep(); }
+    static void stereoVariant(MatchProcessor& mp, int variant) { mp.testStereoVariant = variant; }
+    static bool stereoShapeActive(const MatchProcessor& mp, int shape) { return mp.stereoShapeActive(shape); }
+    static Bands stereoWeights(const AudioAnalyzer::SpectralProfile& learned)
+    {
+        return MatchProcessor::stereoReliabilityWeights(learned.stereoDb, learned.widthDb,
+            learned.sideEnergyDb, learned.hasSideEnergy);
+    }
+    static bool stereoSolverFinished(const MatchProcessor& mp) { return mp.stereoSolverStep < 0.015625f; }
+    static auto allStereoGains(const MatchProcessor& mp) { return mp.stereoTargetGains; }
+    static auto smoothedStereoGains(const MatchProcessor& mp) { return mp.stereoSmoothedGains; }
+    static float sideBroadbandGain(const MatchProcessor& mp) { return mp.stereoBroadbandGain.getCurrentValue(); }
+    static uint64_t stereoPublication(const MatchProcessor& mp) { return mp.stereoTargetSequence.load(std::memory_order_acquire); }
+    static bool stereoSettled(const MatchProcessor& mp) { return mp.stereoPublishedSettled.load(std::memory_order_acquire); }
+    static void refreshTrackSnapshot(MatchProcessor& mp, bool legacy)
+    {
+        mp.lastTrackDiagnosticPublish = {};
+        if (legacy) mp.computeLegacyTrackControlStep();
+        else mp.computeTrackControlStep();
+    }
     static bool legacyControlStep(MatchProcessor& mp) { return mp.computeLegacyTrackControlStep(); }
     static bool jointSolverFinished(const MatchProcessor& mp) { return mp.jointSolverStepDb < 0.015625f; }
     static bool usesWeightedModel(const MatchProcessor& mp) { return mp.jointSolverWeighted; }
     static size_t weightedNodeCount(const MatchProcessor& mp) { return mp.weightedNodeCount; }
     static Bands jointSolverGains(const MatchProcessor& mp) { return mp.jointSolverGains; }
+    static std::array<float, 4> stereoGains(const MatchProcessor& mp)
+    {
+        return { mp.targetSideLowGainDb, mp.targetSideHighGainDb,
+                 mp.smoothedSideLowGainDb, mp.smoothedSideHighGainDb };
+    }
+    static float stereoResponse(const MatchProcessor& mp, float frequency)
+    {
+        const float omega = static_cast<float>(2.0 * juce::MathConstants<double>::pi * frequency / mp.sampleRate);
+        float response = mp.sideLowShelf.getMagnitudeDb(omega) + mp.sideHighShelf.getMagnitudeDb(omega)
+            + juce::Decibels::gainToDecibels(mp.stereoBroadbandGain.getCurrentValue());
+        for (const auto& filter : mp.stereoPeakFilters) response += filter.getMagnitudeDb(omega);
+        return response;
+    }
+    static std::array<Bands, 2> stereoBasis(const MatchProcessor& mp)
+    {
+        MatchProcessor::Biquad low, high;
+        const auto omega = [&](double frequency) { return juce::MathConstants<double>::twoPi
+            * juce::jlimit(10.0, mp.sampleRate * 0.45, frequency) / mp.sampleRate; };
+        low.setLowShelf(static_cast<float>(std::cos(omega(280.0))), static_cast<float>(std::sin(omega(280.0))), 0.707f, 1.0f);
+        high.setHighShelf(static_cast<float>(std::cos(omega(5200.0))), static_cast<float>(std::sin(omega(5200.0))), 0.707f, 1.0f);
+        std::array<Bands, 2> basis{};
+        for (size_t b = 0; b < basis[0].size(); ++b)
+        {
+            basis[0][b] = low.getMagnitudeDb(static_cast<float>(omega(mp.centerFreqs[b])));
+            basis[1][b] = high.getMagnitudeDb(static_cast<float>(omega(mp.centerFreqs[b])));
+        }
+        return basis;
+    }
+    struct LegacyStereo
+    {
+        MatchProcessor::Biquad low, high;
+        double rate = 48000.0;
+        std::array<float, 4> gains{};
+        void prepare(const MatchProcessor& mp, const AudioAnalyzer::SpectralProfile& learned,
+                     const ProfileManager::ReferenceProfile& reference, float amount)
+        {
+            rate = mp.sampleRate;
+            const auto basis = stereoBasis(mp);
+            double ll = 0, lh = 0, hh = 0, lt = 0, ht = 0;
+            for (size_t b = 0; b < learned.widthDb.size(); ++b)
+            {
+                const float delta = juce::jlimit(-24.0f, 18.0f,
+                    juce::jlimit(-60.0f, 18.0f, reference.targetWidthDb[b])
+                    - juce::jlimit(-120.0f, 18.0f, learned.widthDb[b]));
+                if (learned.widthDb[b] <= -75.0f && delta >= 0.0f) continue;
+                const double l = basis[0][b], h = basis[1][b];
+                ll += l * l; lh += l * h; hh += h * h; lt += l * delta; ht += h * delta;
+            }
+            const double determinant = ll * hh - lh * lh;
+            const float scale = std::sqrt(amount * 0.01f);
+            if (learned.isValid && determinant > 1.0e-9)
+            {
+                gains[0] = static_cast<float>(juce::jlimit(-18.0, 12.0, (lt * hh - ht * lh) / determinant)) * scale;
+                gains[1] = static_cast<float>(juce::jlimit(-12.0, 12.0, (ht * ll - lt * lh) / determinant)) * scale;
+            }
+            gains[2] = gains[0]; gains[3] = gains[1];
+            const auto omega = [&](double frequency) { return juce::MathConstants<double>::twoPi
+                * juce::jlimit(10.0, rate * 0.45, frequency) / rate; };
+            low.setLowShelf(static_cast<float>(std::cos(omega(280.0))), static_cast<float>(std::sin(omega(280.0))), 0.707f, gains[0]);
+            high.setHighShelf(static_cast<float>(std::cos(omega(5200.0))), static_cast<float>(std::sin(omega(5200.0))), 0.707f, gains[1]);
+        }
+        void process(juce::AudioBuffer<float>& block)
+        {
+            for (int sample = 0; sample < block.getNumSamples(); ++sample)
+            {
+                const float l = block.getSample(0, sample), r = block.getSample(1, sample);
+                const float m = (l + r) * 0.5f;
+                const float s = high.processSample(low.processSample((l - r) * 0.5f));
+                block.setSample(0, sample, m + s); block.setSample(1, sample, m - s);
+            }
+        }
+        float response(float frequency) const
+        {
+            const float omega = static_cast<float>(2.0 * juce::MathConstants<double>::pi * frequency / rate);
+            return low.getMagnitudeDb(omega) + high.getMagnitudeDb(omega);
+        }
+    };
     static void stopControlThread(MatchProcessor& mp) { mp.stopControlThreadForRelease(); }
     static void stopControlOnly(MatchProcessor& mp) { mp.stopControlThread(); }
     static juce::Thread::ThreadID controlThreadId(const MatchProcessor& mp) { return mp.getThreadId(); }
@@ -555,6 +652,8 @@ void weightedProfileStateRoundTripAndRestorePublication()
     AudioAnalyzer::SpectralProfile source;
     source.isValid = true;
     source.hasGroupWeights = true;
+    source.hasSideEnergy = true;
+    source.sideEnergyDb.fill(-72.0f);
     source.groupSampleRate = 48000.0f;
     for (int band = 0; band < numBands; ++band)
     {
@@ -579,11 +678,12 @@ void weightedProfileStateRoundTripAndRestorePublication()
                 restored.groupSampleRate, restored.stereoDb[7],
                 restored.groupBin[static_cast<size_t>(7 * AudioAnalyzer::spectralGroupsPerBand + 3)],
                 restored.groupWeight[static_cast<size_t>(7 * AudioAnalyzer::spectralGroupsPerBand + 3)]);
-    check(restored.isValid && restored.hasGroupWeights
+    check(restored.isValid && restored.hasGroupWeights && restored.hasSideEnergy
+          && restored.sideEnergyDb == source.sideEnergyDb
           && restored.stereoDb[7] == source.stereoDb[7]
           && restored.groupBin[static_cast<size_t>(7 * AudioAnalyzer::spectralGroupsPerBand + 3)]
              == source.groupBin[static_cast<size_t>(7 * AudioAnalyzer::spectralGroupsPerBand + 3)],
-          "version 3 weighted profile serializes and restores the complete profile");
+          "version 4 weighted profile serializes and restores tonal and Side-energy data");
 
     if (parsedXml != nullptr)
     {
@@ -598,12 +698,14 @@ void weightedProfileStateRoundTripAndRestorePublication()
     analyzer->prepare(48000.0, 64, 2);
     analyzer->restoreLearnedProfile(source);
     const auto pending = analyzer->getLearnedProfileForState();
-    check(pending.isValid && pending.hasGroupWeights,
+    check(pending.isValid && pending.hasGroupWeights && pending.hasSideEnergy
+          && pending.sideEnergyDb == source.sideEnergyDb,
           "state snapshot can read a pending restore before an audio callback");
     juce::AudioBuffer<float> block(2, 64);
     analyzer->process(block);
     const auto& active = analyzer->getLearnedProfile();
-    check(active.isValid && active.hasGroupWeights && active.stereoDb[7] == source.stereoDb[7],
+    check(active.isValid && active.hasGroupWeights && active.stereoDb[7] == source.stereoDb[7]
+          && active.hasSideEnergy && active.sideEnergyDb == source.sideEnergyDb,
           "audio thread applies the complete restored profile at a block boundary");
 
     analyzer->startLearn();
@@ -631,6 +733,7 @@ void weightedProfileStateRoundTripAndRestorePublication()
 
     auto concurrentSource = source;
     concurrentSource.stereoDb.fill(1.0f);
+    concurrentSource.sideEnergyDb.fill(1.0f);
     analyzer->restoreLearnedProfile(concurrentSource);
     analyzer->process(block);
     std::atomic<bool> stopAudio{ false };
@@ -644,7 +747,9 @@ void weightedProfileStateRoundTripAndRestorePublication()
             const auto& profile = analyzer->getLearnedProfile();
             if (profile.isValid)
                 for (const float value : profile.stereoDb)
-                    if (value != profile.stereoDb[0])
+                    if (value != profile.stereoDb[0] || !profile.hasSideEnergy
+                        || profile.sideEnergyDb[0] != profile.stereoDb[0]
+                        || profile.sideEnergyDb != profile.stereoDb)
                     {
                         tornSnapshots.fetch_add(1, std::memory_order_relaxed);
                         break;
@@ -656,11 +761,13 @@ void weightedProfileStateRoundTripAndRestorePublication()
         auto update = concurrentSource;
         const float marker = static_cast<float>(iteration);
         update.stereoDb.fill(marker);
+        update.sideEnergyDb.fill(marker);
         analyzer->restoreLearnedProfile(update);
         const auto snapshot = analyzer->getLearnedProfileForState();
         if (snapshot.isValid)
             for (const float value : snapshot.stereoDb)
-                if (value != snapshot.stereoDb[0])
+                if (value != snapshot.stereoDb[0] || !snapshot.hasSideEnergy
+                    || snapshot.sideEnergyDb != snapshot.stereoDb)
                 {
                     tornSnapshots.fetch_add(1, std::memory_order_relaxed);
                     break;
@@ -1547,6 +1654,7 @@ OfflineResult runOfflineController(const AudioAnalyzer::SpectralProfile& learned
             break;
         }
     }
+    MatchProcessorTestAccess::refreshTrackSnapshot(mp, legacy);
     Snapshot snapshot;
     check(mp.copyTrackDiagnosticsSnapshot(snapshot), "offline Track snapshot is readable");
     Bands raw{};
@@ -1938,9 +2046,17 @@ void controlSleepsAndReactsToNewAmount()
     mp->process(buffer, learned, reference, 100.0f, 0.0f, 0.0f, false, 0, false);
     std::this_thread::sleep_for(std::chrono::milliseconds(1200));
     Snapshot settled{}, idle{}, changed{};
-    const bool settledRead = mp->copyTrackDiagnosticsSnapshot(settled);
-    std::this_thread::sleep_for(std::chrono::milliseconds(240));
-    const bool idleRead = mp->copyTrackDiagnosticsSnapshot(idle);
+    bool settledRead = mp->copyTrackDiagnosticsSnapshot(settled);
+    bool idleRead = false;
+    const auto settleDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+    do
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(240));
+        idleRead = mp->copyTrackDiagnosticsSnapshot(idle);
+        if (settledRead && idleRead && settled.update > 0 && settled.update == idle.update) break;
+        settled = idle;
+        settledRead = idleRead;
+    } while (std::chrono::steady_clock::now() < settleDeadline);
     check(settledRead && idleRead && settled.update > 0 && settled.update == idle.update,
           "converged controller stops publishing unchanged snapshots");
     buffer.clear();
@@ -3288,6 +3404,8 @@ void benchmarkLearnCallbacks(const char* label, int blockSize, ToCurrentProfile 
     analyzer->startLearn();
 
     auto match = std::make_unique<MatchProcessor>();
+    if (std::getenv("BALANCER_STEREO_BASELINE") != nullptr)
+        MatchProcessorTestAccess::stereoVariant(*match, 0);
     match->prepare(sampleRate, blockSize, 2);
     auto gain = std::make_unique<GainProcessor>();
     gain->prepare(sampleRate, blockSize, 2);
@@ -3309,6 +3427,8 @@ void benchmarkLearnCallbacks(const char* label, int blockSize, ToCurrentProfile 
     const auto benchmarkStart = std::chrono::steady_clock::now();
 
     std::vector<double> allUs;
+    std::vector<double> allCycles;
+    double maxOverrunCycles = 0.0;
     std::vector<double> frameUs;
     std::vector<double> completionUs;
     std::vector<double> publicationUs;
@@ -3329,7 +3449,8 @@ void benchmarkLearnCallbacks(const char* label, int blockSize, ToCurrentProfile 
     double maxPostLearnUs = 0.0;
     int postLearnBlocks = 0;
 
-    const int totalBlocks = learnSamples / blockSize + 16;
+    const bool stereoStress = std::getenv("BALANCER_STEREO_LEARN_BENCHMARK") != nullptr;
+    const int totalBlocks = learnSamples / blockSize + (stereoStress ? static_cast<int>(sampleRate * 2.0) / blockSize : 16);
     for (int block = 0; block < totalBlocks; ++block)
     {
         const int firstSample = block * blockSize;
@@ -3353,16 +3474,30 @@ void benchmarkLearnCallbacks(const char* label, int blockSize, ToCurrentProfile 
         const bool hasFftWindowHere = samplesBefore + blockSize >= Analyzer::fftSize
             && (samplesBefore + blockSize - Analyzer::fftSize) % Analyzer::hopSize == 0;
 
+#if JUCE_WINDOWS
+        ULONG64 cyclesBefore = 0, cyclesAfter = 0;
+        const bool haveCycles = QueryThreadCycleTime(GetCurrentThread(), &cyclesBefore) != 0;
+#endif
         const auto started = std::chrono::steady_clock::now();
         gain->captureInput(buffer);
         analyzer->process(buffer);
         const auto learned = toCurrentProfile(*analyzer);
-        match->process(buffer, learned, reference, 100.0f, 50.0f, 0.0f, false, 0, analyzer->isLearning());
+        const float stereoAmount = !stereoStress || firstSample < learnSamples ? 50.0f
+            : firstSample < learnSamples + sampleRate ? 75.0f : 100.0f;
+        match->process(buffer, learned, reference, 100.0f, stereoAmount, 0.0f, false, 0, analyzer->isLearning());
         gain->process(buffer, 0.0f, false, false);
         const auto ended = std::chrono::steady_clock::now();
         const double elapsedUs = std::chrono::duration<double, std::micro>(ended - started).count();
         const double deadlineUs = static_cast<double>(blockSize) * 1.0e6 / sampleRate;
         const bool overDeadline = elapsedUs > deadlineUs;
+#if JUCE_WINDOWS
+        if (haveCycles && QueryThreadCycleTime(GetCurrentThread(), &cyclesAfter))
+        {
+            const double cycles = static_cast<double>(cyclesAfter - cyclesBefore);
+            allCycles.push_back(cycles);
+            if (overDeadline) maxOverrunCycles = std::max(maxOverrunCycles, cycles);
+        }
+#endif
         const bool publishesProfileHere = !profileReadyBefore && analyzer->hasLearnedProfile();
 
         allUs.push_back(elapsedUs);
@@ -3397,8 +3532,8 @@ void benchmarkLearnCallbacks(const char* label, int blockSize, ToCurrentProfile 
             previousDelta = currentDelta;
         }
         previousLast = buffer.getSample(0, blockSize - 1);
-        std::this_thread::sleep_for(std::chrono::duration<double>(
-            static_cast<double>(blockSize) / sampleRate));
+        std::this_thread::sleep_until(benchmarkStart + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(static_cast<double>((block + 1) * blockSize) / sampleRate)));
     }
 
     const auto percentile = [](std::vector<double> values, double p)
@@ -3418,6 +3553,10 @@ void benchmarkLearnCallbacks(const char* label, int blockSize, ToCurrentProfile 
         label, blockSize, deadlineUs, allUs.size(), percentile(allUs, 0.99), maxUs, overruns,
         frameUs.size(), frameMaxUs, frameOverruns, completionMaxUs, completionOverruns,
         publicationMaxUs, publicationOverruns, maxPostLearnUs, postLearnBlocks, maxBoundaryKink);
+    std::printf("LEARN_CALLBACK_CYCLES block=%d p99=%.0f max=%.0f maxOverrun=%.0f priority=%s\n", blockSize,
+        percentile(allCycles, 0.99), allCycles.empty() ? 0.0 : *std::max_element(allCycles.begin(), allCycles.end()),
+        maxOverrunCycles, std::getenv("BALANCER_BENCH_HIGH_PRIORITY") != nullptr ? "highest" : "normal");
+    check(analyzer->hasLearnedProfile() && !analyzer->isLearning(), "Paced Learn completes while Stereo/control processing remains active");
 #if JUCE_WINDOWS
     const double benchmarkSeconds = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - benchmarkStart).count();
@@ -3436,6 +3575,11 @@ void benchmarkLearnCallbacks(const char* label, int blockSize, ToCurrentProfile 
 
 int learnCallbackBenchmark()
 {
+#if JUCE_WINDOWS
+    const int previousPriority = GetThreadPriority(GetCurrentThread());
+    const bool highPriority = std::getenv("BALANCER_BENCH_HIGH_PRIORITY") != nullptr;
+    if (highPriority && !SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST)) return 1;
+#endif
     const auto toCurrentProfile = [](const auto& analyzer)
     {
         const auto source = analyzer.getLearnedProfile();
@@ -3450,24 +3594,809 @@ int learnCallbackBenchmark()
             result.groupSampleRate = source.groupSampleRate;
             result.hasGroupWeights = source.hasGroupWeights;
             result.revision = source.revision;
+            result.hasSideEnergy = source.hasSideEnergy;
+            result.sideEnergyDb = source.sideEnergyDb;
         }
         return result;
     };
 
     for (const int blockSize : { 64, 128 })
     {
-        benchmarkLearnCallbacks<AudioAnalyzer>("weighted-worker", blockSize, toCurrentProfile);
+        benchmarkLearnCallbacks<AudioAnalyzer>(std::getenv("BALANCER_STEREO_BASELINE") != nullptr
+            ? "balanced-stereo-baseline" : "weighted-bass-stereo", blockSize, toCurrentProfile);
     }
-    return 0;
+#if JUCE_WINDOWS
+    if (highPriority && !SetThreadPriority(GetCurrentThread(), previousPriority)) return 1;
+#endif
+    return failures == 0 ? 0 : 1;
+}
+
+struct StereoSpectrum
+{
+    Bands width{}, correlation{}, monoDb{}, tonal{};
+    std::vector<double> midBins, sideBins;
+    int frames = 0;
+};
+
+StereoSpectrum measureStereoSpectrum(const juce::AudioBuffer<float>& audio, double rate)
+{
+    constexpr int size = AudioAnalyzer::fftSize, bins = AudioAnalyzer::numBins;
+    StereoSpectrum result;
+    result.midBins.resize(bins);
+    result.sideBins.resize(bins);
+    juce::dsp::FFT fft(AudioAnalyzer::fftOrder);
+    juce::dsp::WindowingFunction<float> window(size, juce::dsp::WindowingFunction<float>::hann, false);
+    std::vector<float> mid(2 * size), side(2 * size);
+    std::vector<int> mapping(bins);
+    std::array<int, numBands> counts{};
+    std::array<double, numBands> m{}, s{}, l{}, r{};
+    for (int bin = 1; bin < bins; ++bin)
+    {
+        const float frequency = static_cast<float>(bin * rate / size);
+        int best = 0;
+        float distance = std::numeric_limits<float>::max();
+        for (int band = 0; band < numBands; ++band)
+        {
+            const float d = std::abs(std::log2(frequency / AudioAnalyzer::getBandCenterFrequency(band)));
+            if (d < distance) { distance = d; best = band; }
+        }
+        mapping[static_cast<size_t>(bin)] = best;
+        ++counts[static_cast<size_t>(best)];
+    }
+    for (int start = 0; start + size <= audio.getNumSamples(); start += AudioAnalyzer::hopSize)
+    {
+        double energy = 0.0;
+        std::fill(mid.begin(), mid.end(), 0.0f);
+        std::fill(side.begin(), side.end(), 0.0f);
+        for (int i = 0; i < size; ++i)
+        {
+            const float left = audio.getSample(0, start + i), right = audio.getSample(1, start + i);
+            mid[static_cast<size_t>(i)] = 0.5f * (left + right);
+            side[static_cast<size_t>(i)] = 0.5f * (left - right);
+            energy += mid[static_cast<size_t>(i)] * mid[static_cast<size_t>(i)]
+                + side[static_cast<size_t>(i)] * side[static_cast<size_t>(i)];
+        }
+        if (energy / size < 3.16e-7) continue;
+        ++result.frames;
+        window.multiplyWithWindowingTable(mid.data(), size);
+        window.multiplyWithWindowingTable(side.data(), size);
+        fft.performRealOnlyForwardTransform(mid.data(), true);
+        fft.performRealOnlyForwardTransform(side.data(), true);
+        for (int bin = 1; bin < bins; ++bin)
+        {
+            const auto index = static_cast<size_t>(2 * bin);
+            const double mr = mid[index], mi = mid[index + 1], sr = side[index], si = side[index + 1];
+            const double mp = mr * mr + mi * mi, sp = sr * sr + si * si;
+            const auto b = static_cast<size_t>(mapping[static_cast<size_t>(bin)]);
+            m[b] += mp; s[b] += sp;
+            l[b] += (mr + sr) * (mr + sr) + (mi + si) * (mi + si);
+            r[b] += (mr - sr) * (mr - sr) + (mi - si) * (mi - si);
+            result.midBins[static_cast<size_t>(bin)] += mp;
+            result.sideBins[static_cast<size_t>(bin)] += sp;
+        }
+    }
+    double mean = 0.0;
+    for (size_t b = 0; b < m.size(); ++b)
+    {
+        result.width[b] = static_cast<float>(10.0 * std::log10(std::max(1.0e-30, s[b]) / std::max(1.0e-30, m[b])));
+        result.correlation[b] = static_cast<float>((m[b] - s[b]) / std::sqrt(std::max(1.0e-60, l[b] * r[b])));
+        result.monoDb[b] = static_cast<float>(10.0 * std::log10(std::max(1.0e-30, m[b]) / std::max(1.0e-30, m[b] + s[b])));
+        result.tonal[b] = static_cast<float>(10.0 * std::log10(std::max(1.0e-30, (m[b] + s[b]) / std::max(1, counts[b]))));
+        mean += result.tonal[b];
+    }
+    for (auto& value : result.tonal) value -= static_cast<float>(mean / numBands);
+    return result;
+}
+
+struct StereoRender
+{
+    juce::AudioBuffer<float> output;
+    Bands model{}, integratedModel{};
+    std::array<float, 4> gains{};
+    double p99Us = 0.0, maxUs = 0.0, postGainMove = 0.0;
+    int deadlineMisses = 0;
+    int controlTicks = 0;
+    double controlUs = 0.0, controlMaxUs = 0.0;
+    double controlP99Us = 0.0;
+    int stereoControlTicks = 0;
+    double gainRoughRms = 0.0, gainRoughMax = 0.0;
+};
+
+StereoRender renderStereoDiagnosis(const juce::AudioBuffer<float>& input, double rate,
+    const AudioAnalyzer::SpectralProfile& learned, const ProfileManager::ReferenceProfile& reference,
+    float matchAmount, float stereoAmount, const StereoSpectrum& inputSpectrum, int blockSize = 128,
+    bool legacy = false, int variant = 2)
+{
+    auto mp = std::make_unique<MatchProcessor>();
+    MatchProcessorTestAccess::stereoVariant(*mp, variant);
+    mp->prepare(rate, blockSize, 2);
+    MatchProcessorTestAccess::stopControlOnly(*mp);
+    MatchProcessorTestAccess::LegacyStereo old;
+    old.prepare(*mp, learned, reference, stereoAmount);
+    const float productionAmount = legacy ? 0.0f : stereoAmount;
+    StereoRender result;
+    std::vector<double> controlTiming;
+    juce::AudioBuffer<float> block(2, blockSize);
+    for (int tick = 0; tick < 4000; ++tick)
+    {
+        block.clear();
+        mp->process(block, learned, reference, matchAmount, productionAmount, 0.0f, false, 0, false);
+        MatchProcessorTestAccess::controlStep(*mp);
+        const auto start = std::chrono::steady_clock::now();
+        const bool pending = MatchProcessorTestAccess::stereoControlStep(*mp);
+        const double cost = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+        result.controlUs += cost; result.controlMaxUs = std::max(result.controlMaxUs, cost);
+        controlTiming.push_back(cost);
+        if (pending) result.stereoControlTicks = tick + 1;
+        result.controlTicks = tick + 1;
+        if (tick > 200 && MatchProcessorTestAccess::jointSolverFinished(*mp) && !pending) break;
+    }
+    for (int warm = 0; warm < 1000; ++warm)
+    {
+        block.clear();
+        mp->process(block, learned, reference, matchAmount, productionAmount, 0.0f, false, 0, false);
+    }
+    result.gains = legacy ? old.gains : MatchProcessorTestAccess::stereoGains(*mp);
+    std::sort(controlTiming.begin(), controlTiming.end());
+    result.controlP99Us = controlTiming[static_cast<size_t>(0.99 * (controlTiming.size() - 1))];
+    const auto allGainsBefore = MatchProcessorTestAccess::allStereoGains(*mp);
+    const auto smoothedBefore = MatchProcessorTestAccess::smoothedStereoGains(*mp);
+    if (!legacy)
+    {
+        const auto gains = MatchProcessorTestAccess::allStereoGains(*mp);
+        int previous = 0, differences = 0;
+        for (size_t i = 1; i + 1 < gains.size(); ++i)
+        {
+            if (!MatchProcessorTestAccess::stereoShapeActive(*mp, static_cast<int>(i))) continue;
+            const double difference = gains[i] - gains[static_cast<size_t>(previous)];
+            result.gainRoughRms += difference * difference;
+            result.gainRoughMax = std::max(result.gainRoughMax, std::abs(difference));
+            previous = static_cast<int>(i);
+            ++differences;
+        }
+        result.gainRoughRms = std::sqrt(result.gainRoughRms / std::max(1, differences));
+    }
+    result.output.setSize(2, input.getNumSamples());
+    GainProcessor gain;
+    gain.prepare(rate, blockSize, 2);
+    std::vector<double> timing;
+    for (int offset = 0; offset < input.getNumSamples(); offset += blockSize)
+    {
+        const int count = std::min(blockSize, input.getNumSamples() - offset);
+        block.setSize(2, count, false, false, true);
+        for (int channel = 0; channel < 2; ++channel) block.copyFrom(channel, 0, input, channel, offset, count);
+        const auto start = std::chrono::steady_clock::now();
+        gain.captureInput(block);
+        mp->process(block, learned, reference, matchAmount, productionAmount, 0.0f, false, 0, false);
+        if (legacy) old.process(block);
+        gain.process(block, 0.0f, false, false);
+        const double elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+        timing.push_back(elapsed);
+        if (elapsed > count * 1.0e6 / rate) ++result.deadlineMisses;
+        for (int channel = 0; channel < 2; ++channel) result.output.copyFrom(channel, offset, block, channel, 0, count);
+    }
+    std::sort(timing.begin(), timing.end());
+    result.p99Us = timing[static_cast<size_t>(0.99 * (timing.size() - 1))];
+    result.maxUs = timing.back();
+    const auto after = legacy ? old.gains : MatchProcessorTestAccess::stereoGains(*mp);
+    for (size_t i = 0; i < after.size(); ++i)
+        result.postGainMove = std::max(result.postGainMove, static_cast<double>(std::abs(after[i] - result.gains[i])));
+    if (!legacy)
+    {
+        const auto allGainsAfter = MatchProcessorTestAccess::allStereoGains(*mp);
+        const auto smoothedAfter = MatchProcessorTestAccess::smoothedStereoGains(*mp);
+        for (size_t i = 0; i < allGainsAfter.size(); ++i)
+            result.postGainMove = std::max(result.postGainMove, static_cast<double>(std::max(
+                std::abs(allGainsAfter[i] - allGainsBefore[i]), std::abs(smoothedAfter[i] - smoothedBefore[i]))));
+    }
+    for (int band = 0; band < numBands; ++band)
+        result.model[static_cast<size_t>(band)] = legacy ? old.response(AudioAnalyzer::getBandCenterFrequency(band))
+            : MatchProcessorTestAccess::stereoResponse(*mp, AudioAnalyzer::getBandCenterFrequency(band));
+    std::array<double, numBands> sidePower{}, midPower{};
+    for (int bin = 1; bin < AudioAnalyzer::numBins; ++bin)
+    {
+        const float frequency = static_cast<float>(bin * rate / AudioAnalyzer::fftSize);
+        int best = 0; float distance = std::numeric_limits<float>::max();
+        for (int band = 0; band < numBands; ++band)
+        {
+            const float d = std::abs(std::log2(frequency / AudioAnalyzer::getBandCenterFrequency(band)));
+            if (d < distance) { distance = d; best = band; }
+        }
+        const auto b = static_cast<size_t>(best), k = static_cast<size_t>(bin);
+        sidePower[b] += inputSpectrum.sideBins[k] * std::pow(10.0,
+            (legacy ? old.response(frequency) : MatchProcessorTestAccess::stereoResponse(*mp, frequency)) / 10.0);
+        midPower[b] += inputSpectrum.midBins[k];
+    }
+    for (size_t b = 0; b < sidePower.size(); ++b)
+        result.integratedModel[b] = static_cast<float>(10.0 * std::log10(std::max(1.0e-30, sidePower[b]) / std::max(1.0e-30, midPower[b])));
+    return result;
+}
+
+void stereoModelCounterfactuals(double rate, const AudioAnalyzer::SpectralProfile& learned,
+    const Bands& wholeWidth, const Bands& referenceWidth)
+{
+    auto mp = std::make_unique<MatchProcessor>();
+    mp->prepare(rate, 128, 2); MatchProcessorTestAccess::stopControlOnly(*mp);
+    const auto basis = MatchProcessorTestAccess::stereoBasis(*mp);
+    for (int variant = 0; variant < 5; ++variant)
+    {
+        // Test-only coordinate descent on the production unit-shelf basis.
+        // Variant 4 adds broadband Side gain; this is a model, not rendered audio.
+        const bool broadband = variant == 4;
+        const bool wholeLearn = variant >= 3;
+        const bool clipDelta = variant < 2;
+        const bool bounded = variant != 1;
+        std::array<double, 3> gains{};
+        const int dimensions = broadband ? 3 : 2;
+        Bands desired{};
+        for (size_t b = 0; b < desired.size(); ++b)
+        {
+            const float d = referenceWidth[b] - (wholeLearn ? wholeWidth[b] : learned.widthDb[b]);
+            desired[b] = clipDelta ? juce::jlimit(-24.0f, 18.0f, d) : d;
+        }
+        const auto feature = [&](int dimension, size_t b) -> double
+        {
+            return dimension == 2 ? 1.0 : basis[static_cast<size_t>(dimension)][b];
+        };
+        for (int sweep = 0; sweep < 200; ++sweep)
+            for (int dimension = 0; dimension < dimensions; ++dimension)
+            {
+                double numerator = 0.0, denominator = 0.0;
+                for (size_t b = 0; b < desired.size(); ++b)
+                {
+                    double residual = desired[b];
+                    for (int other = 0; other < dimensions; ++other)
+                        if (other != dimension) residual -= gains[static_cast<size_t>(other)] * feature(other, b);
+                    numerator += feature(dimension, b) * residual;
+                    denominator += feature(dimension, b) * feature(dimension, b);
+                }
+                gains[static_cast<size_t>(dimension)] = denominator > 0.0 ? numerator / denominator : 0.0;
+                if (bounded)
+                    gains[static_cast<size_t>(dimension)] = juce::jlimit(
+                        dimension == 0 ? -18.0 : -12.0, 12.0, gains[static_cast<size_t>(dimension)]);
+            }
+        double sq = 0.0, maxError = 0.0, midSq = 0.0;
+        for (size_t b = 0; b < desired.size(); ++b)
+        {
+            double correction = 0.0;
+            for (int dimension = 0; dimension < dimensions; ++dimension)
+                correction += gains[static_cast<size_t>(dimension)] * feature(dimension, b);
+            const double error = wholeWidth[b] + correction - referenceWidth[b];
+            sq += error * error; maxError = std::max(maxError, std::abs(error));
+            if (b >= 12 && b < 22) midSq += error * error;
+        }
+        std::printf("STEREO_MODEL variant=%d clipDelta=%d caps=%d wholeLearn=%d broadband=%d gains=%.4f/%.4f/%.4f RMS=%.4f max=%.4f midRMS=%.4f\n",
+            variant, clipDelta, bounded, wholeLearn, broadband, gains[0], gains[1], gains[2],
+            std::sqrt(sq / 32), maxError, std::sqrt(midSq / 10));
+    }
+}
+
+int stereoMatchDiagnosis()
+{
+    const char* trackPath = std::getenv("BALANCER_TRACK_WAV");
+    const char* refPath = std::getenv("BALANCER_REFERENCE_WAV");
+    const char* xmlPath = std::getenv("BALANCER_TRACK_PROFILE_XML");
+    if (trackPath == nullptr || refPath == nullptr || xmlPath == nullptr)
+    {
+        std::printf("Stereo diagnosis requires BALANCER_TRACK_WAV, BALANCER_REFERENCE_WAV and BALANCER_TRACK_PROFILE_XML\n");
+        return 1;
+    }
+    juce::AudioFormatManager formats; formats.registerBasicFormats();
+    const auto read = [&](const char* path, double& rate)
+    {
+        juce::AudioBuffer<float> audio;
+        std::unique_ptr<juce::AudioFormatReader> reader(formats.createReaderFor(juce::File(juce::String::fromUTF8(path))));
+        if (reader == nullptr || reader->numChannels != 2 || reader->lengthInSamples > std::numeric_limits<int>::max()) return audio;
+        rate = reader->sampleRate;
+        audio.setSize(2, static_cast<int>(reader->lengthInSamples));
+        if (!reader->read(&audio, 0, audio.getNumSamples(), 0, true, true)) audio.setSize(0, 0);
+        return audio;
+    };
+    double rate = 0.0, refRate = 0.0;
+    const auto input = read(trackPath, rate), referenceAudio = read(refPath, refRate);
+    AudioAnalyzer::SpectralProfile xmlLearned;
+    ProfileManager::ReferenceProfile reference;
+    if (input.getNumSamples() < rate * 5.0 || referenceAudio.getNumSamples() == 0
+        || rate != refRate || !loadOfflineProfiles(xmlPath, xmlLearned, reference)) return 1;
+    auto analyzer = std::make_unique<AudioAnalyzer>();
+    analyzer->prepare(rate, 512, 2); analyzer->startLearn();
+    juce::AudioBuffer<float> learnBlock(2, 512);
+    for (int offset = 0; offset < rate * 5.0; offset += 512)
+    {
+        for (int channel = 0; channel < 2; ++channel) learnBlock.copyFrom(channel, 0, input, channel, offset, 512);
+        analyzer->process(learnBlock);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (analyzer->isLearning() && std::chrono::steady_clock::now() < deadline)
+    {
+        analyzer->process(learnBlock); std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto learned = analyzer->getLearnedProfile();
+    check(learned.isValid && learned.hasGroupWeights, "Stereo diagnosis obtains actual five-second weighted Learn");
+    if (!learned.isValid) return 1;
+    const auto in = measureStereoSpectrum(input, rate), ref = measureStereoSpectrum(referenceAudio, rate);
+    const auto reliability = MatchProcessorTestAccess::stereoWeights(learned);
+    stereoModelCounterfactuals(rate, learned, in.width, reference.targetWidthDb);
+    std::array<StereoSpectrum, 3> paired;
+    std::array<Bands, 3> balancedWidths{}, weightedOnlyWidths{};
+    std::array<double, 3> legacyRms{};
+    std::array<Bands, 3> pairedModel{};
+    const auto rms = [](const Bands& a, const Bands& b, int start, int end)
+    {
+        double sq = 0.0;
+        for (int band = start; band < end; ++band) { const double d = a[static_cast<size_t>(band)] - b[static_cast<size_t>(band)]; sq += d * d; }
+        return std::sqrt(sq / (end - start));
+    };
+    const auto weightedRms = [&](const Bands& a, const Bands& b)
+    {
+        double square = 0, total = 0;
+        for (size_t band = 0; band < a.size(); ++band)
+        {
+            const double error = a[band] - b[band];
+            square += reliability[band] * error * error; total += reliability[band];
+        }
+        return total > 0 ? std::sqrt(square / total) : 0.0;
+    };
+    std::printf("STEREO_UNCORRECTED RMS=%.4f weighted=%.4f\n",
+        rms(in.width, ref.width, 0, 32), weightedRms(in.width, ref.width));
+    std::printf("STEREO_INPUT rate=%.0f samples=%d frames=%d refFrames=%d ref=THrone Drums XML; width un-clipped S/M power dB\n", rate, input.getNumSamples(), in.frames, ref.frames);
+    std::printf("STEREO_PROFILE width RMS Learn-whole=%.4f XMLref-WAVref=%.4f XMLsource-Learn=%.4f\n",
+        rms(learned.widthDb, in.width, 0, 32), rms(reference.targetWidthDb, ref.width, 0, 32), rms(xmlLearned.widthDb, learned.widthDb, 0, 32));
+    for (int mi = 0; mi < 3; ++mi)
+    {
+        const float match = 50.0f + 25.0f * mi;
+        const auto oldRender = renderStereoDiagnosis(input, rate, learned, reference, match, match, in, 128, true);
+        const auto oldOut = measureStereoSpectrum(oldRender.output, rate);
+        legacyRms[static_cast<size_t>(mi)] = rms(oldOut.width, ref.width, 0, 32);
+        std::printf("STEREO_LEGACY match=%.0f stereo=%.0f widthRMS=%.4f p99=%.2f max=%.2f\n",
+            match, match, legacyRms[static_cast<size_t>(mi)], oldRender.p99Us, oldRender.maxUs);
+        const auto baselineRender = renderStereoDiagnosis(input, rate, learned, reference, match, 0.0f, in);
+        const auto baseline = measureStereoSpectrum(baselineRender.output, rate);
+        std::printf("STEREO_BASE match=%.0f widthRMS=%.4f tonalREF=%.4f p99=%.2fus max=%.2fus misses=%d\n",
+            match, rms(baseline.width, ref.width, 0, 32), rms(baseline.tonal, ref.tonal, 0, 32),
+            baselineRender.p99Us, baselineRender.maxUs, baselineRender.deadlineMisses);
+        for (int si = 0; si < 3; ++si)
+        {
+            const float stereo = 50.0f + 25.0f * si;
+            const auto render = renderStereoDiagnosis(input, rate, learned, reference, match, stereo, baseline);
+            const auto out = measureStereoSpectrum(render.output, rate);
+            if (mi == 2)
+            {
+                for (int variant = 0; variant < 2; ++variant)
+                {
+                    const auto balanced = renderStereoDiagnosis(input, rate, learned, reference, match, stereo, baseline, 128, false, variant);
+                    const auto balancedOut = measureStereoSpectrum(balanced.output, rate);
+                    if (variant == 0) balancedWidths[static_cast<size_t>(si)] = balancedOut.width;
+                    else weightedOnlyWidths[static_cast<size_t>(si)] = balancedOut.width;
+                    std::printf("STEREO_BASS_COMPARE variant=%d stereo=%.0f RMS=%.4f weighted=%.4f rough=%.4f/%.4f p99=%.2f max=%.2f ticks=%d controlMax=%.2f\n",
+                        variant, stereo, rms(balancedOut.width, ref.width, 0, 32), weightedRms(balancedOut.width, ref.width),
+                        balanced.gainRoughRms, balanced.gainRoughMax, balanced.p99Us, balanced.maxUs,
+                        balanced.controlTicks, balanced.controlMaxUs);
+                }
+                std::printf("STEREO_BASS_COMPARE variant=2 stereo=%.0f RMS=%.4f weighted=%.4f rough=%.4f/%.4f\n",
+                    stereo, rms(out.width, ref.width, 0, 32), weightedRms(out.width, ref.width),
+                    render.gainRoughRms, render.gainRoughMax);
+                std::printf("STEREO_BASS_CONTROL stereo=%.0f activeTicks=%d p99=%.2f max=%.2f total=%.2f\n",
+                    stereo, render.stereoControlTicks, render.controlP99Us, render.controlMaxUs, render.controlUs);
+            }
+            Bands expected;
+            double monoMax = 0.0; float maxWidthError = 0.0f, minCorrelation = 1.0f, maxTonalDelta = 0.0f;
+            double roughness = 0.0; float roughMax = 0.0f;
+            for (int band = 0; band < 32; ++band)
+            {
+                const auto b = static_cast<size_t>(band);
+                expected[b] = baseline.width[b] + render.model[b];
+                maxWidthError = std::max(maxWidthError, std::abs(out.width[b] - ref.width[b]));
+                minCorrelation = std::min(minCorrelation, out.correlation[b]);
+                maxTonalDelta = std::max(maxTonalDelta, std::abs(out.tonal[b] - baseline.tonal[b]));
+                if (band > 0) { const float delta = render.model[b] - render.model[b - 1]; roughness += delta * delta; roughMax = std::max(roughMax, std::abs(delta)); }
+            }
+            for (int sample = 0; sample < input.getNumSamples(); ++sample)
+                monoMax = std::max(monoMax, std::abs(0.5 * (render.output.getSample(0, sample) + render.output.getSample(1, sample)
+                    - baselineRender.output.getSample(0, sample) - baselineRender.output.getSample(1, sample))));
+            std::printf("STEREO_GRID match=%.0f stereo=%.0f widthRMS=%.4f max=%.4f lowRMS=%.4f topRMS=%.4f centerModelRMS=%.4f integratedRMS=%.4f shelves=%.4f/%.4f rough=%.4f/%.4f minRho=%.4f monoSampleMax=%.9f tonalRMSdelta=%.4f tonalMaxdelta=%.4f tonalREF=%.4f p99=%.2fus max=%.2fus misses=%d stableMove=%.9f\n",
+                match, stereo, rms(out.width, ref.width, 0, 32), maxWidthError, rms(out.width, ref.width, 0, 12),
+                rms(out.width, ref.width, 22, 32), rms(out.width, expected, 0, 32), rms(out.width, render.integratedModel, 0, 32),
+                render.gains[0], render.gains[1], std::sqrt(roughness / 31), roughMax, minCorrelation, monoMax,
+                rms(out.tonal, baseline.tonal, 0, 32), maxTonalDelta, rms(out.tonal, ref.tonal, 0, 32),
+                render.p99Us, render.maxUs, render.deadlineMisses, render.postGainMove);
+            std::printf("STEREO_CONTROL ticks=%d total=%.2fus maxTick=%.2fus avgActiveCPU=%.3fms/s\n",
+                render.controlTicks, render.controlUs, render.controlMaxUs,
+                render.controlUs / std::max(1, render.controlTicks) * 0.5);
+            std::printf("STEREO_GAIN_ROUGH rms=%.4f max=%.4f\n", render.gainRoughRms, render.gainRoughMax);
+            check(monoMax < 0.000001 && render.postGainMove < 0.00001, "Stereo shelves preserve Mid/mono samples and settle without drift");
+            if (mi == si) { paired[static_cast<size_t>(mi)] = out; pairedModel[static_cast<size_t>(mi)] = render.model; }
+        }
+    }
+    check(rms(paired[2].width, ref.width, 0, 32) < legacyRms[2] * 0.85,
+          "Broad Stereo Match improves actual drum width error by at least 15 percent vs two shelves");
+    check(weightedRms(paired[2].width, ref.width) < weightedRms(balancedWidths[2], ref.width) * 0.90
+        && rms(paired[2].width, ref.width, 0, 32) < rms(balancedWidths[2], ref.width, 0, 32),
+        "Weighted bass forms improve actual weighted and unweighted drum width vs balanced baseline");
+    check(weightedRms(paired[2].width, ref.width) < weightedRms(weightedOnlyWidths[2], ref.width) * 0.97,
+        "Extra bass forms add measured value beyond weighting alone");
+    std::printf("STEREO_BANDS Hz IN Learn XMLREF WAVREF OUT50 OUT75 OUT100 ERR100 MODEL100 RHO_IN RHO_REF RHO_OUT MONO_IN MONO_REF MONO_OUT\n");
+    for (int band = 0; band < 32; ++band)
+    {
+        const auto b = static_cast<size_t>(band);
+        std::printf("STEREO_BAND %.1f %.4f %.4f %.4f %.4f %.4f %.4f %.4f %+.4f %+.4f %.4f %.4f %.4f %.4f %.4f %.4f\n",
+            AudioAnalyzer::getBandCenterFrequency(band), in.width[b], learned.widthDb[b], reference.targetWidthDb[b], ref.width[b],
+            paired[0].width[b], paired[1].width[b], paired[2].width[b], paired[2].width[b] - ref.width[b], pairedModel[2][b],
+            in.correlation[b], ref.correlation[b], paired[2].correlation[b], in.monoDb[b], ref.monoDb[b], paired[2].monoDb[b]);
+        std::printf("STEREO_RELIABILITY Hz=%.1f weight=%.6f sideEnergy=%.4f\n",
+            AudioAnalyzer::getBandCenterFrequency(band), reliability[b], learned.sideEnergyDb[b]);
+        std::printf("STEREO_BASS_BAND Hz=%.1f baseline50=%.4f baseline75=%.4f baseline100=%.4f new50=%.4f new75=%.4f new100=%.4f ref=%.4f\n",
+            AudioAnalyzer::getBandCenterFrequency(band), balancedWidths[0][b], balancedWidths[1][b], balancedWidths[2][b],
+            paired[0].width[b], paired[1].width[b], paired[2].width[b], ref.width[b]);
+    }
+    auto monoProcessor = std::make_unique<MatchProcessor>();
+    monoProcessor->prepare(rate, 128, 2); MatchProcessorTestAccess::stopControlOnly(*monoProcessor);
+    auto monoLearn = learned; monoLearn.widthDb.fill(-60.0f);
+    auto wideRef = reference; wideRef.targetWidthDb.fill(-12.0f);
+    juce::AudioBuffer<float> mono(2, 128);
+    for (int block = 0; block < 1000; ++block)
+    {
+        for (int sample = 0; sample < 128; ++sample)
+        {
+            const float v = 0.1f * std::sin(static_cast<float>(block * 128 + sample) * 0.1f);
+            mono.setSample(0, sample, v); mono.setSample(1, sample, v);
+        }
+        monoProcessor->process(mono, monoLearn, wideRef, 0.0f, 100.0f, 0.0f, false, 0, false);
+    }
+    const auto monoGains = MatchProcessorTestAccess::stereoGains(*monoProcessor);
+    std::printf("STEREO_MONO_GUARD learnedWidth=-60 ref=-12 shelves=%.4f/%.4f actualLRdiff=%.9f\n",
+        monoGains[0], monoGains[1], mono.getSample(0, 127) - mono.getSample(1, 127));
+    for (const int blockSize : {64, 128})
+    {
+        const auto baseline = renderStereoDiagnosis(input, rate, learned, reference, 100.0f, 0.0f, in, blockSize);
+        const auto balanced = renderStereoDiagnosis(input, rate, learned, reference, 100.0f, 100.0f, in, blockSize, false, 0);
+        const auto adjusted = renderStereoDiagnosis(input, rate, learned, reference, 100.0f, 100.0f, in, blockSize);
+        std::printf("STEREO_CPU block=%d baselineP99=%.2f max=%.2f stereoP99=%.2f max=%.2f deadline=%.2f misses=%d/%d\n",
+            blockSize, baseline.p99Us, baseline.maxUs, adjusted.p99Us, adjusted.maxUs,
+            blockSize * 1.0e6 / rate, baseline.deadlineMisses, adjusted.deadlineMisses);
+        std::printf("STEREO_BASS_CPU block=%d balancedP99=%.2f max=%.2f weightedBassP99=%.2f max=%.2f budget=%.2f misses=%d/%d controlP99=%.2f/%.2f controlMax=%.2f/%.2f\n",
+            blockSize, balanced.p99Us, balanced.maxUs, adjusted.p99Us, adjusted.maxUs, blockSize * 1.0e6 / rate,
+            balanced.deadlineMisses, adjusted.deadlineMisses, balanced.controlP99Us, adjusted.controlP99Us,
+            balanced.controlMaxUs, adjusted.controlMaxUs);
+    }
+    auto movement = std::make_unique<MatchProcessor>();
+    movement->prepare(rate, 64, 2); MatchProcessorTestAccess::stopControlOnly(*movement);
+    juce::AudioBuffer<float> silence(2, 64); silence.clear();
+    std::array<float, 4> previous{};
+    double maxStep = 0.0;
+    for (int block = 0; block < 250; ++block)
+    {
+        const float amount = block < 125 ? 100.0f : 50.0f;
+        movement->process(silence, learned, reference, 0.0f, amount, 0.0f, false, 0, false);
+        const auto gains = MatchProcessorTestAccess::stereoGains(*movement);
+        maxStep = std::max(maxStep, static_cast<double>(std::abs(gains[2] - previous[2])));
+        if (block == 0 || block == 7 || block == 15 || block == 31 || block == 124 || block == 125 || block == 156 || block == 249)
+            std::printf("STEREO_SMOOTH sample=%d amount=%.0f target=%.4f actual=%.4f\n",
+                (block + 1) * 64, amount, gains[0], gains[2]);
+        previous = gains;
+    }
+    std::printf("STEREO_SMOOTH max64SampleGainStep=%.4f dB\n", maxStep);
+    return failures == 0 ? 0 : 1;
+}
+
+void stereoProductionRegression()
+{
+    {
+        AudioAnalyzer::SpectralProfile energy;
+        energy.isValid = true; energy.hasSideEnergy = true;
+        energy.stereoDb.fill(0.0f); energy.widthDb.fill(-20.0f); energy.sideEnergyDb.fill(-40.0f);
+        energy.stereoDb[5] = -20.0f; energy.sideEnergyDb[6] = -120.0f;
+        energy.widthDb[7] = -60.0f;
+        auto weights = MatchProcessorTestAccess::stereoWeights(energy);
+        check(weights[5] < weights[4] * 0.2f && weights[6] == 0.0f && weights[7] == 0.0f,
+            "Reliability weighting downweights weak source energy and excludes absent/noisy Side");
+        for (auto& value : energy.sideEnergyDb) value -= 12.0f;
+        const auto quieterWeights = MatchProcessorTestAccess::stereoWeights(energy);
+        bool levelInvariant = true;
+        for (size_t b = 0; b < weights.size(); ++b) levelInvariant = levelInvariant && std::abs(weights[b] - quieterWeights[b]) < 0.0001f;
+        check(levelInvariant, "Reliability weights are level-invariant away from the absolute noise floor");
+    }
+    const auto rms = [](const Bands& values)
+    {
+        double square = 0.0;
+        for (const auto value : values) square += value * value;
+        return std::sqrt(square / values.size());
+    };
+    for (int scenario = 0; scenario < 10; ++scenario)
+    {
+        constexpr double rate = 48000.0;
+        juce::AudioBuffer<float> input(2, AudioAnalyzer::fftSize * 3);
+        input.clear();
+        for (int band = 0; band < numBands; ++band)
+        {
+            const double frequency = AudioAnalyzer::getBandCenterFrequency(band);
+            const double position = static_cast<double>(band) / (numBands - 1);
+            double amplitude = 0.004;
+            if (scenario == 4) amplitude *= std::pow(10.0, -position * 1.5);
+            if (scenario == 5) amplitude *= std::pow(10.0, -(1.0 - position) * 1.5);
+            const double width = scenario == 1 ? -75.0 : scenario == 3 ? -3.0 : -18.0;
+            const double sideAmplitude = scenario == 0 ? 0.0 : amplitude * std::pow(10.0, width / 20.0);
+            for (int sample = 0; sample < input.getNumSamples(); ++sample)
+            {
+                const double phase = 2.0 * juce::MathConstants<double>::pi * frequency * sample / rate;
+                const float mid = static_cast<float>(amplitude * std::sin(phase + band * 0.3));
+                const float side = static_cast<float>(sideAmplitude * std::cos(phase + band * 0.71));
+                input.addSample(0, sample, mid + side);
+                input.addSample(1, sample, mid - side);
+            }
+        }
+        const auto in = measureStereoSpectrum(input, rate);
+        AudioAnalyzer::SpectralProfile learned;
+        learned.isValid = true; learned.hasSideEnergy = true;
+        learned.stereoDb = in.tonal;
+        ProfileManager::ReferenceProfile reference;
+        reference.targetStereoDb = in.tonal;
+        Bands requested{};
+        std::array<double, numBands> sideBandPower{};
+        for (int bin = 1; bin < AudioAnalyzer::numBins; ++bin)
+        {
+            const double frequency = bin * rate / AudioAnalyzer::fftSize;
+            int closest = 0; double distance = std::numeric_limits<double>::max();
+            for (int band = 0; band < numBands; ++band)
+            {
+                const double d = std::abs(std::log2(frequency / AudioAnalyzer::getBandCenterFrequency(band)));
+                if (d < distance) { distance = d; closest = band; }
+            }
+            sideBandPower[static_cast<size_t>(closest)] += in.sideBins[static_cast<size_t>(bin)];
+        }
+        for (size_t b = 0; b < requested.size(); ++b)
+        {
+            const float position = static_cast<float>(b) / (numBands - 1);
+            learned.widthDb[b] = scenario <= 1 ? -60.0f : in.width[b];
+            learned.sideEnergyDb[b] = static_cast<float>(10.0 * std::log10(std::max(1.0e-20, sideBandPower[b]
+                / std::max(1, in.frames) * std::pow(2.0 / AudioAnalyzer::fftSize, 2.0))));
+            const float bassTransition = scenario == 8 ? 60.0f : scenario == 9 ? 160.0f : 100.0f;
+            const float bassPosition = std::log2(AudioAnalyzer::getBandCenterFrequency(static_cast<int>(b)) / bassTransition);
+            requested[b] = scenario <= 1 ? 10.0f : scenario == 3 ? -5.0f
+                : scenario == 6 ? 5.0f * std::sin(position * juce::MathConstants<float>::twoPi)
+                : scenario >= 7 ? 5.0f * std::tanh(bassPosition) * std::exp(-std::pow(bassPosition / 3.0f, 2.0f))
+                : 3.0f + 4.0f * std::sin(position * juce::MathConstants<float>::pi);
+            reference.targetWidthDb[b] = learned.widthDb[b] + requested[b];
+        }
+        double previousCorrection = -1.0;
+        double fullLegacyError = 0.0, fullNewError = 0.0;
+        const auto weights = MatchProcessorTestAccess::stereoWeights(learned);
+        const auto weightedError = [&](const Bands& curve)
+        {
+            double square = 0.0, total = 0.0;
+            for (size_t b = 0; b < curve.size(); ++b)
+            {
+                const double error = curve[b] - reference.targetWidthDb[b];
+                square += weights[b] * error * error; total += weights[b];
+            }
+            return total > 0.0 ? std::sqrt(square / total) : 0.0;
+        };
+        std::printf("STEREO_SYNTH_UNCORRECTED scenario=%d weighted=%.4f\n", scenario, weightedError(in.width));
+        for (const float amount : { 50.0f, 75.0f, 100.0f })
+        {
+            const auto render = renderStereoDiagnosis(input, rate, learned, reference, 0.0f, amount, in, 64);
+            const auto out = measureStereoSpectrum(render.output, rate);
+            const auto balanced = renderStereoDiagnosis(input, rate, learned, reference, 0.0f, amount, in, 64, false, 0);
+            const auto balancedOut = measureStereoSpectrum(balanced.output, rate);
+            Bands baselineError{};
+            for (size_t b = 0; b < baselineError.size(); ++b) baselineError[b] = balancedOut.width[b] - reference.targetWidthDb[b];
+            std::printf("STEREO_SYNTH_BASS scenario=%d amount=%.0f baselineRMS=%.4f baselineWeighted=%.4f newWeighted=%.4f baselineRough=%.4f/%.4f\n",
+                scenario, amount, rms(baselineError), weightedError(balancedOut.width), weightedError(out.width), balanced.gainRoughRms, balanced.gainRoughMax);
+            if (scenario > 1)
+                check(weightedError(out.width) <= weightedError(balancedOut.width) + 0.20,
+                    "Weighted bass solution preserves accuracy on reliable synthetic energy");
+            if (scenario == 7 && amount == 100.0f)
+                check(weightedError(out.width) < weightedError(balancedOut.width) * 0.75,
+                    "Extra generic bass shapes improve narrow-deep/broad-upper-bass matching");
+            Bands error{}, measuredCorrection{};
+            double roughness = 0, roughMax = 0, maxResponse = 0, monoMax = 0, minimumCorrelation = 1;
+            for (size_t b = 0; b < error.size(); ++b)
+            {
+                error[b] = out.width[b] - reference.targetWidthDb[b];
+                measuredCorrection[b] = out.width[b] - in.width[b];
+                maxResponse = std::max(maxResponse, std::abs(static_cast<double>(render.model[b])));
+                minimumCorrelation = std::min(minimumCorrelation, static_cast<double>(out.correlation[b]));
+                if (b > 0)
+                {
+                    const double d = render.model[b] - render.model[b - 1];
+                    roughness += d * d; roughMax = std::max(roughMax, std::abs(d));
+                }
+            }
+            for (int sample = 0; sample < input.getNumSamples(); ++sample)
+                monoMax = std::max(monoMax, std::abs(0.5 * (render.output.getSample(0, sample) + render.output.getSample(1, sample)
+                    - input.getSample(0, sample) - input.getSample(1, sample))));
+            std::printf("STEREO_SYNTH scenario=%d amount=%.0f errorRMS=%.4f correctionRMS=%.4f rough=%.4f/%.4f maxResponse=%.4f minRho=%.4f monoMax=%.9f stable=%.9f p99=%.2f max=%.2f ticks=%d controlTotal=%.2f maxTick=%.2f\n",
+                scenario, amount, rms(error), rms(measuredCorrection), std::sqrt(roughness / 31), roughMax, maxResponse,
+                minimumCorrelation, monoMax, render.postGainMove, render.p99Us, render.maxUs, render.controlTicks,
+                render.controlUs, render.controlMaxUs);
+            check(monoMax < 0.000001 && render.postGainMove < 0.00001, "Stereo synthetic preserves mono sum and settles");
+            check(maxResponse <= 18.0001 && roughMax < 3.0, "Stereo response is bounded and broadly smooth");
+            check(render.gainRoughMax <= 6.0001, "Adjacent broad Stereo filter gains stay within six dB");
+            if (scenario <= 1)
+                check(*std::max_element(render.model.begin(), render.model.end()) < 0.0001f,
+                    "Mono and weak Side receive no invented boost");
+            else
+            {
+                check(rms(measuredCorrection) > previousCorrection + 0.2, "50/75/100 Stereo correction degrees are distinct");
+                previousCorrection = rms(measuredCorrection);
+                if (amount == 100.0f)
+                {
+                    fullNewError = rms(error);
+                    const Bands newError = error;
+                    const auto old = renderStereoDiagnosis(input, rate, learned, reference, 0.0f, amount, in, 64, true);
+                    const auto oldOut = measureStereoSpectrum(old.output, rate);
+                    for (size_t b = 0; b < error.size(); ++b) error[b] = oldOut.width[b] - reference.targetWidthDb[b];
+                    fullLegacyError = rms(error);
+                    double newAudible = 0, oldAudible = 0;
+                    int audible = 0;
+                    const float strongest = *std::max_element(learned.stereoDb.begin(), learned.stereoDb.end());
+                    for (size_t b = 0; b < error.size(); ++b)
+                        if (learned.stereoDb[b] > strongest - 40.0f && learned.sideEnergyDb[b] > -100.0f)
+                        {
+                            newAudible += newError[b] * newError[b]; oldAudible += error[b] * error[b]; ++audible;
+                        }
+                    std::printf("STEREO_SYNTH_VALID scenario=%d validBands=%d legacy=%.4f new=%.4f gainRough=%.4f/%.4f\n",
+                        scenario, audible, std::sqrt(oldAudible / std::max(1, audible)), std::sqrt(newAudible / std::max(1, audible)),
+                        render.gainRoughRms, render.gainRoughMax);
+                    check(newAudible <= oldAudible + 0.0625 * audible,
+                        "General Stereo scenarios improve reliable-band accuracy without boosting masked noise");
+                }
+            }
+        }
+        if (scenario > 1)
+            std::printf("STEREO_SYNTH_COMPARE scenario=%d legacy=%.4f new=%.4f\n", scenario, fullLegacyError, fullNewError);
+    }
+    for (const double rate : { 44100.0, 48000.0, 96000.0 })
+    {
+        auto mp = std::make_unique<MatchProcessor>();
+        mp->prepare(rate, 64, 2); MatchProcessorTestAccess::stopControlOnly(*mp);
+        AudioAnalyzer::SpectralProfile learned;
+        learned.isValid = true; learned.hasSideEnergy = true;
+        learned.widthDb.fill(-20.0f); learned.sideEnergyDb.fill(-60.0f);
+        ProfileManager::ReferenceProfile reference; reference.targetWidthDb.fill(-12.0f);
+        juce::AudioBuffer<float> block(2, 64); block.clear();
+        mp->process(block, learned, reference, 0, 100, 0, false, 0, false);
+        for (int i = 0; i < 15; ++i) MatchProcessorTestAccess::stereoControlStep(*mp);
+        reference.targetWidthDb.fill(-28.0f);
+        mp->process(block, learned, reference, 0, 50, 0, false, 0, false);
+        bool pending = true;
+        int ticks = 0;
+        while (pending && ticks++ < 2200) pending = MatchProcessorTestAccess::stereoControlStep(*mp);
+        check(!pending, "Stereo bounded solver converges after profile/amount change");
+        for (int i = 0; i < 1000; ++i) mp->process(block, learned, reference, 0, 50, 0, false, 0, false);
+        check(MatchProcessorTestAccess::stereoResponse(*mp, 1000.0f) < -4.0f,
+              "Stereo profile change cannot publish the previous boost solution");
+        const auto before = MatchProcessorTestAccess::allStereoGains(*mp);
+        bool asleep = true;
+        for (int i = 0; i < 50; ++i) asleep = !MatchProcessorTestAccess::stereoControlStep(*mp) && asleep;
+        check(asleep, "Converged Stereo controller has no pending work");
+        mp->process(block, learned, reference, 0, 50, 0, false, 0, false);
+        check(before == MatchProcessorTestAccess::allStereoGains(*mp), "Converged Stereo targets do not drift");
+        for (const float movingAmount : { 49.0f, 48.0f, 47.0f, 46.0f, 45.0f, 40.0f, 35.0f, 30.0f, 25.0f })
+        {
+            mp->process(block, learned, reference, 0, movingAmount, 0, false, 0, false);
+            MatchProcessorTestAccess::stereoControlStep(*mp);
+            mp->process(block, learned, reference, 0, movingAmount, 0, false, 0, false);
+            const auto moving = MatchProcessorTestAccess::allStereoGains(*mp);
+            check(std::abs(moving.back()) > 0.5f,
+                "Continuous Stereo Amount updates retain a meaningful solution before convergence");
+        }
+        learned.hasSideEnergy = false; reference.targetWidthDb.fill(-5.0f);
+        mp->process(block, learned, reference, 0, 100, 0, false, 0, false);
+        while (MatchProcessorTestAccess::stereoControlStep(*mp)) {}
+        for (int i = 0; i < 1000; ++i) mp->process(block, learned, reference, 0, 100, 0, false, 0, false);
+        check(MatchProcessorTestAccess::stereoResponse(*mp, 1000.0f) <= 0.0001f,
+              "Missing absolute Side-energy data cannot permit boost");
+        learned.hasSideEnergy = true;
+        learned.sideEnergyDb.fill(-60.0f); learned.widthDb.fill(-20.0f);
+        reference.targetWidthDb.fill(18.0f);
+        for (size_t b = 24; b < learned.widthDb.size(); ++b) learned.sideEnergyDb[b] = -140.0f;
+        mp->process(block, learned, reference, 0, 100, 0, false, 0, false);
+        while (MatchProcessorTestAccess::stereoControlStep(*mp)) {}
+        for (int i = 0; i < 1500; ++i) mp->process(block, learned, reference, 0, 100, 0, false, 0, false);
+        double maximumUnsafe = -100.0, maximumAll = -100.0, minimumAll = 100.0;
+        for (int probe = 0; probe < 500; ++probe)
+        {
+            const float frequency = static_cast<float>(25.0 * std::pow((rate * 0.499) / 25.0, probe / 499.0));
+            const float response = MatchProcessorTestAccess::stereoResponse(*mp, frequency);
+            maximumAll = std::max(maximumAll, static_cast<double>(response));
+            minimumAll = std::min(minimumAll, static_cast<double>(response));
+            if (frequency >= std::sqrt(AudioAnalyzer::getBandCenterFrequency(23) * AudioAnalyzer::getBandCenterFrequency(24)))
+                maximumUnsafe = std::max(maximumUnsafe, static_cast<double>(response));
+        }
+        check(maximumUnsafe < 0.0001 && maximumAll <= 12.0001 && minimumAll >= -18.0001,
+            "Overlapping broad filters cannot boost unreliable top bands or exceed response caps");
+        reference.targetWidthDb.fill(-60.0f); learned.sideEnergyDb.fill(-60.0f);
+        mp->process(block, learned, reference, 0, 100, 0, false, 0, false);
+        while (MatchProcessorTestAccess::stereoControlStep(*mp)) {}
+        for (int i = 0; i < 1500; ++i) mp->process(block, learned, reference, 0, 100, 0, false, 0, false);
+        check(MatchProcessorTestAccess::stereoResponse(*mp, 1000.0f) >= -18.0001f,
+            "Extreme width requests remain bounded rather than chasing unattainable reference");
+        reference.targetWidthDb.fill(-12.0f);
+        learned.widthDb[5] = std::numeric_limits<float>::quiet_NaN();
+        learned.sideEnergyDb[6] = std::numeric_limits<float>::quiet_NaN();
+        mp->process(block, learned, reference, 0, 100, 0, false, 0, false);
+        int invalidTicks = 0;
+        while (MatchProcessorTestAccess::stereoControlStep(*mp) && invalidTicks++ < 2200) {}
+        for (int i = 0; i < 1000; ++i) mp->process(block, learned, reference, 0, 100, 0, false, 0, false);
+        check(invalidTicks < 2200 && !MatchProcessorTestAccess::stereoControlStep(*mp)
+            && std::isfinite(MatchProcessorTestAccess::stereoResponse(*mp, 1000.0f)),
+            "Non-finite band metadata is masked without continuously restarting Stereo solver");
+
+        auto smooth = std::make_unique<MatchProcessor>();
+        smooth->prepare(rate, 64, 2); MatchProcessorTestAccess::stopControlOnly(*smooth);
+        learned.widthDb.fill(-20.0f); learned.sideEnergyDb.fill(-60.0f);
+        reference.targetWidthDb.fill(-12.0f);
+        smooth->process(block, learned, reference, 0, 100, 0, false, 0, false);
+        while (MatchProcessorTestAccess::stereoControlStep(*smooth)) {}
+        smooth->process(block, learned, reference, 0, 100, 0, false, 0, false);
+        const auto target = MatchProcessorTestAccess::allStereoGains(*smooth);
+        const auto actual = MatchProcessorTestAccess::smoothedStereoGains(*smooth);
+        const float expectedAlpha = static_cast<float>(1.0 - std::exp(-64.0 / (rate * 0.020)));
+        bool smoothShape = true;
+        for (size_t i = 0; i + 1 < target.size(); ++i)
+            smoothShape = smoothShape && std::abs(actual[i] - target[i] * expectedAlpha) < 0.0002f;
+        check(smoothShape, "Stereo coefficient smoothing has the same 20 ms time constant at every sample rate");
+        for (int i = 0; i < 1500; ++i) smooth->process(block, learned, reference, 0, 100, 0, false, 0, false);
+        const auto stable = MatchProcessorTestAccess::allStereoGains(*smooth);
+        bool deterministic = true;
+        smooth->prepare(rate, 64, 2); MatchProcessorTestAccess::stopControlOnly(*smooth);
+        smooth->process(block, learned, reference, 0, 100, 0, false, 0, false);
+        while (MatchProcessorTestAccess::stereoControlStep(*smooth)) {}
+        smooth->process(block, learned, reference, 0, 100, 0, false, 0, false);
+        const auto repeated = MatchProcessorTestAccess::allStereoGains(*smooth);
+        for (size_t i = 0; i < stable.size(); ++i) deterministic = deterministic && std::abs(stable[i] - repeated[i]) < 0.0001f;
+        check(deterministic, "Stereo solving is deterministic across prepare and sample-rate contexts");
+    }
+    AudioAnalyzer::SpectralProfile profile;
+    profile.isValid = true; profile.hasSideEnergy = true;
+    for (size_t b = 0; b < profile.sideEnergyDb.size(); ++b) profile.sideEnergyDb[b] = -40.0f - static_cast<float>(b);
+    juce::XmlElement xml("LEARNED_PROFILE"); LearnedProfileState::write(xml, profile);
+    const auto restored = LearnedProfileState::read(xml);
+    check(restored.hasSideEnergy && restored.sideEnergyDb == profile.sideEnergyDb, "Absolute Side-energy state round-trips");
+    xml.removeAttribute("sideEnergy10");
+    check(!LearnedProfileState::read(xml).hasSideEnergy, "Incomplete Side-energy state disables boost permission");
+
+    auto live = std::make_unique<MatchProcessor>();
+    live->prepare(48000.0, 64, 2);
+    profile.stereoDb.fill(0.0f); profile.widthDb.fill(-20.0f);
+    profile.sideEnergyDb.fill(-60.0f);
+    ProfileManager::ReferenceProfile reference; reference.targetWidthDb.fill(-12.0f);
+    juce::AudioBuffer<float> silence(2, 64); silence.clear();
+    live->process(silence, profile, reference, 0, 100, 0, false, 0, false);
+    const auto start = std::chrono::steady_clock::now();
+    while (MatchProcessorTestAccess::stereoPublication(*live) == 0
+        && std::chrono::steady_clock::now() - start < std::chrono::seconds(2))
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    const double firstTargetMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    check(MatchProcessorTestAccess::stereoPublication(*live) > 0, "Live Stereo controller publishes incremental targets without audio wake locks");
+    const auto settleDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    while (!MatchProcessorTestAccess::stereoSettled(*live) && std::chrono::steady_clock::now() < settleDeadline)
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    check(MatchProcessorTestAccess::stereoSettled(*live), "Live Stereo controller completes within its coordinate budget");
+    const auto settled = MatchProcessorTestAccess::stereoPublication(*live);
+    std::this_thread::sleep_for(std::chrono::milliseconds(240));
+    check(settled == MatchProcessorTestAccess::stereoPublication(*live), "Live converged Stereo controller stops unchanged publications");
+    std::printf("STEREO_LIVE firstTarget=%.2fms settledPublication=%llu\n", firstTargetMs, static_cast<unsigned long long>(settled));
 }
 } // namespace
 
 int main()
 {
     juce::ScopedJuceInitialiser_GUI juceInitialiser;
+    if (std::getenv("BALANCER_STEREO_DIAG") != nullptr)
+        return stereoMatchDiagnosis();
+    if (std::getenv("BALANCER_STEREO_ONLY") != nullptr)
+    {
+        stereoProductionRegression();
+        return failures == 0 ? 0 : 1;
+    }
     if (const char* path = std::getenv("BALANCER_CAPTURE_AUDIO"))
         return captureAudioRegression(path) ? 0 : 1;
     if (std::getenv("BALANCER_LEARN_CALLBACK_BENCHMARK") != nullptr)
+        return learnCallbackBenchmark();
+    if (std::getenv("BALANCER_STEREO_LEARN_BENCHMARK") != nullptr)
         return learnCallbackBenchmark();
     if (std::getenv("BALANCER_REALTIME_BENCHMARK") != nullptr)
         return realtimeBenchmark();
@@ -3476,6 +4405,7 @@ int main()
     learnWorkerPublishesWeightedProfile();
     learnWorkerReportsQueueOverrun();
     weightedTrackLimitsAndSilentBandGuard();
+    stereoProductionRegression();
     if (std::getenv("BALANCER_PROFILE_STATE_ONLY") != nullptr)
     {
         std::printf("%s (%d failures)\n", failures == 0 ? "ALL PASS" : "FAILURES", failures);

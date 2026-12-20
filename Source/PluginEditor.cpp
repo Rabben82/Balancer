@@ -607,8 +607,8 @@ void BalancerAudioProcessorEditor::timerCallback()
 
 	stereoDiagnosticLabel.setText(
 		juce::String(hasStereoLearn ? "LEARN: READY" : "LEARN: WAITING")
-		+ " | LOW " + signedDb(lowCorrection)
-		+ " | HIGH " + signedDb(highCorrection)
+		+ " | 80 Hz " + signedDb(lowCorrection)
+		+ " | 8 kHz " + signedDb(highCorrection)
 		+ "\nMATCH INPUT " + juce::String(effectiveMatchAmount, 1) + "%"
 		+ " | L/R EQ DIFF " + juce::String(matchEqLrResponseDifferenceDb, 4) + " dB"
 		+ "\nMEASURED SHAPE: open TRACK DIAG"

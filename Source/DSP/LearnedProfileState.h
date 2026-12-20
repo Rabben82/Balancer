@@ -30,12 +30,15 @@ inline bool hasValidGroups(const AudioAnalyzer::SpectralProfile& profile) noexce
 
 inline void write(juce::XmlElement& node, const AudioAnalyzer::SpectralProfile& profile)
 {
-	node.setAttribute("version", 3);
+	node.setAttribute("version", 4);
+	node.setAttribute("hasSideEnergy", profile.hasSideEnergy);
 	for (int band = 0; band < AudioAnalyzer::numBands; ++band)
 	{
 		const auto index = static_cast<size_t>(band);
 		node.setAttribute("stereo" + juce::String(band), static_cast<double>(profile.stereoDb[index]));
 		node.setAttribute("width" + juce::String(band), static_cast<double>(profile.widthDb[index]));
+		if (profile.hasSideEnergy)
+			node.setAttribute("sideEnergy" + juce::String(band), static_cast<double>(profile.sideEnergyDb[index]));
 	}
 	if (!hasValidGroups(profile))
 		return;
@@ -54,7 +57,7 @@ inline AudioAnalyzer::SpectralProfile read(const juce::XmlElement& node)
 {
 	AudioAnalyzer::SpectralProfile profile;
 	const int version = node.getIntAttribute("version", 0);
-	if (version != 2 && version != 3)
+	if (version != 2 && version != 3 && version != 4)
 		return profile;
 	for (int band = 0; band < AudioAnalyzer::numBands; ++band)
 	{
@@ -71,7 +74,23 @@ inline AudioAnalyzer::SpectralProfile read(const juce::XmlElement& node)
 		profile.widthDb[static_cast<size_t>(band)] = static_cast<float>(width);
 	}
 	profile.isValid = true;
-	if (version != 3)
+	if (version == 4 && node.getBoolAttribute("hasSideEnergy"))
+	{
+		profile.hasSideEnergy = true;
+		for (int band = 0; band < AudioAnalyzer::numBands; ++band)
+		{
+			const auto name = "sideEnergy" + juce::String(band);
+			const double value = node.getDoubleAttribute(name);
+			if (!node.hasAttribute(name) || !std::isfinite(value)
+				|| !std::isfinite(static_cast<float>(value)))
+			{
+				profile.hasSideEnergy = false;
+				break;
+			}
+			profile.sideEnergyDb[static_cast<size_t>(band)] = static_cast<float>(value);
+		}
+	}
+	if (version < 3)
 		return profile;
 
 	const auto* groups = node.getChildByName("TRACK_GROUPS");
