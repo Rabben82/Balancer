@@ -347,6 +347,27 @@ public:
 		}
 	}
 
+	void positionComboBoxText(juce::ComboBox& box, juce::Label& label) override
+	{
+		constexpr int arrowReserve = 30;
+		constexpr int leftInset = 7;
+		const auto font = getComboBoxFont(box);
+		auto bounds = box.getLocalBounds().reduced(1);
+		const auto symmetric = bounds.reduced(arrowReserve - 1, 0);
+		const int textWidth = juce::roundToInt(std::ceil(
+			juce::GlyphArrangement::getStringWidth(font, box.getText()))) + 10;
+		if (textWidth <= symmetric.getWidth())
+			label.setBounds(symmetric);
+		else
+		{
+			// Long names stay as close to the centre as possible without reaching the arrow.
+			const int right = bounds.getRight() - (arrowReserve - 1);
+			const int left = juce::jmax(bounds.getX() + leftInset, right - textWidth);
+			label.setBounds(left, bounds.getY(), right - left, bounds.getHeight());
+		}
+		label.setFont(font);
+	}
+
 	void drawComboBox(juce::Graphics& g, int width, int height, bool,
 		int, int, int, int, juce::ComboBox& box) override
 	{

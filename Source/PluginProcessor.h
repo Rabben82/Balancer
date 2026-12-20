@@ -51,8 +51,9 @@ public:
 	void switchABState();
 	bool isStateAActive() const noexcept { return activeStateA; }
 
-	bool getMasterMode() const noexcept { return masterMode.load(std::memory_order_relaxed); }
-	int getProfileIndex() const noexcept { return profileIndex.load(std::memory_order_relaxed); }
+	bool getMasterMode() const noexcept { return (profileSelection.load(std::memory_order_relaxed) & 1) != 0; }
+	int getProfileIndex() const noexcept { return profileSelection.load(std::memory_order_relaxed) >> 1; }
+	bool hasLearnTransportInfo() const noexcept { return learnTransportAvailable.load(std::memory_order_relaxed); }
 
 	// Parameter-ID:n
 	static constexpr const char* matchAmountId = "matchAmount";
@@ -65,6 +66,9 @@ public:
 	// State-properties för UI-val som ska följa med i projektfilen
 	static constexpr const char* masterModeProp = "isMasterMode";
 	static constexpr const char* profileIndexProp = "selectedProfileIndex";
+	static constexpr const char* trackProfileIndexProp = "selectedTrackProfileIndex";
+	static constexpr const char* masterProfileIndexProp = "selectedMasterProfileIndex";
+	static constexpr const char* fullLearnModeProp = "fullLearnMode";
 
 private:
 	static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
@@ -78,9 +82,12 @@ private:
 	bool abStatesInitialized = false;
 
 	void syncModeAndProfileFromState() noexcept;
+	int clampProfileIndex(bool isMaster, int index) const noexcept;
 
-	std::atomic<bool> masterMode{ false };
-	std::atomic<int> profileIndex{ 0 };
+	std::atomic<int> profileSelection{ 0 };
+	std::atomic<bool> learnTransportAvailable{ false };
+	bool previousLearnPositionValid = false;
+	juce::int64 expectedLearnPosition = 0;
 
 	JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(BalancerAudioProcessor)
 };

@@ -1,5 +1,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "DSP/LearnedProfileState.h"
 
 BalancerAudioProcessor::BalancerAudioProcessor()
 	: AudioProcessor(BusesProperties()
@@ -9,6 +10,8 @@ BalancerAudioProcessor::BalancerAudioProcessor()
 {
 	parameters.state.setProperty(masterModeProp, false, nullptr);
 	parameters.state.setProperty(profileIndexProp, 0, nullptr);
+	parameters.state.setProperty(trackProfileIndexProp, 0, nullptr);
+	parameters.state.setProperty(masterProfileIndexProp, 0, nullptr);
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout
@@ -63,13 +66,15 @@ BalancerAudioProcessor::createParameterLayout()
 
 void BalancerAudioProcessor::prepareToPlay(double sampleRate, int samplesPerBlock)
 {
+	previousLearnPositionValid = false;
+	learnTransportAvailable.store(false, std::memory_order_relaxed);
 	const int numChannels = juce::jmax(getTotalNumInputChannels(), getTotalNumOutputChannels());
 	engine.prepare(sampleRate, samplesPerBlock, juce::jmax(1, numChannels));
 }
 
 void BalancerAudioProcessor::releaseResources()
 {
-	engine.reset();
+	engine.releaseResources();
 }
 
 bool BalancerAudioProcessor::isBusesLayoutSupported(
@@ -102,8 +107,44 @@ void BalancerAudioProcessor::processBlock(
 	params.autoGain = parameters.getRawParameterValue(autoGainId)->load() >= 0.5f;
 	params.outputDb = parameters.getRawParameterValue(outputId)->load();
 	params.bypassed = parameters.getRawParameterValue(bypassId)->load() >= 0.5f;
-	params.isMasterMode = masterMode.load(std::memory_order_relaxed);
-	params.profileIndex = profileIndex.load(std::memory_order_relaxed);
+	const int selection = profileSelection.load(std::memory_order_relaxed);
+	params.isMasterMode = (selection & 1) != 0;
+	params.profileIndex = selection >> 1;
+
+	if (engine.isLearning() && engine.isFullLearn())
+	{
+		bool available = false;
+		if (auto* hostPlayHead = getPlayHead())
+		{
+			if (auto position = hostPlayHead->getPosition())
+			{
+				available = true;
+				params.transportPlaying = position->getIsPlaying();
+				if (params.transportPlaying)
+				{
+					if (auto samplePosition = position->getTimeInSamples())
+					{
+						params.transportDiscontinuity = previousLearnPositionValid
+							&& *samplePosition != expectedLearnPosition;
+						expectedLearnPosition = *samplePosition + buffer.getNumSamples();
+						previousLearnPositionValid = true;
+					}
+					else
+						previousLearnPositionValid = false;
+				}
+				else
+					previousLearnPositionValid = false;
+			}
+		}
+		learnTransportAvailable.store(available, std::memory_order_relaxed);
+		if (!available)
+		{
+			previousLearnPositionValid = false;
+			params.transportPlaying = false;
+		}
+	}
+	else
+		previousLearnPositionValid = false;
 
 	engine.process(buffer, params);
 }
@@ -149,24 +190,41 @@ void BalancerAudioProcessor::changeProgramName(
 
 void BalancerAudioProcessor::setMasterMode(bool enabled) noexcept
 {
-	masterMode.store(enabled, std::memory_order_relaxed);
+	const auto* property = enabled ? masterProfileIndexProp : trackProfileIndexProp;
+	const int index = clampProfileIndex(enabled, static_cast<int>(parameters.state.getProperty(property, 0)));
 	parameters.state.setProperty(masterModeProp, enabled, nullptr);
+	parameters.state.setProperty(property, index, nullptr);
+	parameters.state.setProperty(profileIndexProp, index, nullptr);
+	profileSelection.store((index << 1) | (enabled ? 1 : 0), std::memory_order_relaxed);
 }
 
 void BalancerAudioProcessor::setProfileIndex(int index) noexcept
 {
-	const int safeIndex = juce::jmax(0, index);
-	profileIndex.store(safeIndex, std::memory_order_relaxed);
+	const bool isMaster = getMasterMode();
+	const int safeIndex = clampProfileIndex(isMaster, index);
+	parameters.state.setProperty(isMaster ? masterProfileIndexProp : trackProfileIndexProp, safeIndex, nullptr);
 	parameters.state.setProperty(profileIndexProp, safeIndex, nullptr);
+	profileSelection.store((safeIndex << 1) | (isMaster ? 1 : 0), std::memory_order_relaxed);
+}
+
+int BalancerAudioProcessor::clampProfileIndex(bool isMaster, int index) const noexcept
+{
+	return juce::jlimit(0, juce::jmax(0, engine.getProfileCount(isMaster) - 1), index);
 }
 
 void BalancerAudioProcessor::syncModeAndProfileFromState() noexcept
 {
-	masterMode.store(static_cast<bool>(parameters.state.getProperty(masterModeProp, false)),
-		std::memory_order_relaxed);
-	profileIndex.store(juce::jmax(0,
-		static_cast<int>(parameters.state.getProperty(profileIndexProp, 0))),
-		std::memory_order_relaxed);
+	const bool isMaster = static_cast<bool>(parameters.state.getProperty(masterModeProp, false));
+	const int legacyIndex = static_cast<int>(parameters.state.getProperty(profileIndexProp, 0));
+	const int trackIndex = clampProfileIndex(false, static_cast<int>(
+		parameters.state.getProperty(trackProfileIndexProp, isMaster ? 0 : legacyIndex)));
+	const int masterIndex = clampProfileIndex(true, static_cast<int>(
+		parameters.state.getProperty(masterProfileIndexProp, isMaster ? legacyIndex : 0)));
+	parameters.state.setProperty(trackProfileIndexProp, trackIndex, nullptr);
+	parameters.state.setProperty(masterProfileIndexProp, masterIndex, nullptr);
+	const int index = isMaster ? masterIndex : trackIndex;
+	parameters.state.setProperty(profileIndexProp, index, nullptr);
+	profileSelection.store((index << 1) | (isMaster ? 1 : 0), std::memory_order_relaxed);
 }
 
 void BalancerAudioProcessor::initializeABStates()
@@ -226,22 +284,12 @@ void BalancerAudioProcessor::getStateInformation(
 	stateBXml->addChildElement(stateB.createXml().release());
 
 	// Learn-profilen är plugin-data, inte en vanlig rattparameter.
-	// Spara både Mid och Side tillsammans med APVTS-state så DAW-projektet
-	// kan återskapa exakt den senast lyckade analysen.
+	// Spara tonal stereo-profil och separat breddprofil tillsammans med APVTS-state.
 	const auto learnedProfile = engine.getLearnedProfileForState();
 	if (learnedProfile.isValid)
 	{
 		auto* profileXml = xml->createNewChildElement("LEARNED_PROFILE");
-		profileXml->setAttribute("version", 1);
-
-		for (int b = 0; b < AudioAnalyzer::numBands; ++b)
-		{
-			const auto index = static_cast<size_t>(b);
-			profileXml->setAttribute("mid" + juce::String(b),
-				static_cast<double>(learnedProfile.midDb[index]));
-			profileXml->setAttribute("side" + juce::String(b),
-				static_cast<double>(learnedProfile.sideDb[index]));
-		}
+		LearnedProfileState::write(*profileXml, learnedProfile);
 	}
 
 	copyXmlToBinary(*xml, destData);
@@ -259,34 +307,8 @@ void BalancerAudioProcessor::setStateInformation(
 		AudioAnalyzer::SpectralProfile restoredProfile;
 		auto* profileXml = xml->getChildByName("LEARNED_PROFILE");
 
-		if (profileXml != nullptr && profileXml->getIntAttribute("version", 0) == 1)
-		{
-			bool isComplete = true;
-			for (int b = 0; b < AudioAnalyzer::numBands; ++b)
-			{
-				const auto index = static_cast<size_t>(b);
-				const auto midName = "mid" + juce::String(b);
-				const auto sideName = "side" + juce::String(b);
-
-				if (!profileXml->hasAttribute(midName) || !profileXml->hasAttribute(sideName))
-				{
-					isComplete = false;
-					break;
-				}
-
-				const double midValue = profileXml->getDoubleAttribute(midName);
-				const double sideValue = profileXml->getDoubleAttribute(sideName);
-				if (!std::isfinite(midValue) || !std::isfinite(sideValue))
-				{
-					isComplete = false;
-					break;
-				}
-
-				restoredProfile.midDb[index] = static_cast<float>(midValue);
-				restoredProfile.sideDb[index] = static_cast<float>(sideValue);
-			}
-			restoredProfile.isValid = isComplete;
-		}
+		if (profileXml != nullptr)
+			restoredProfile = LearnedProfileState::read(*profileXml);
 
 		// Läs in A/B-snapshots innan privata XML-noder tas bort från APVTS-state.
 		auto restoredState = juce::ValueTree::fromXml(*xml);

@@ -21,7 +21,7 @@ public:
         addAndMakeVisible(titleLabel);
 
         descriptionLabel.setText(
-            "Build a Master reference profile from multiple full-length audio files. "
+            "Build a reference profile from multiple full-length audio files. "
             "Files are analyzed locally and are not copied into the profile.",
             juce::dontSendNotification);
         descriptionLabel.setJustificationType(juce::Justification::topLeft);
@@ -104,7 +104,7 @@ public:
         profileDescriptionEditor.setColour(juce::TextEditor::outlineColourId, juce::Colour(0xff41465d));
         addAndMakeVisible(profileDescriptionEditor);
 
-        saveButton.setButtonText("SAVE MASTER PROFILE");
+        saveButton.setButtonText("SAVE PROFILE");
         saveButton.setEnabled(false);
         saveButton.onClick = [this] { saveProfile(); };
         addAndMakeVisible(saveButton);
@@ -126,8 +126,22 @@ public:
     }
 
     std::function<void()> onClose;
-    std::function<bool(const ProfileAnalyzer::ProfileResult&, const juce::String&,
+    std::function<bool(bool, const ProfileAnalyzer::ProfileResult&, const juce::String&,
         const juce::String&)> onSave;
+
+    void setMasterMode(bool masterMode)
+    {
+        isMasterMode = masterMode;
+        titleLabel.setText(masterMode ? "MASTER PROFILE CREATOR" : "TRACK PROFILE CREATOR",
+            juce::dontSendNotification);
+        descriptionLabel.setText(
+            masterMode
+                ? "Build a Master reference profile from multiple full-length mix files. Files are analyzed locally."
+                : "Build a Track reference profile from multiple full-length instrument or track files. Files are analyzed locally.",
+            juce::dontSendNotification);
+        saveButton.setButtonText(masterMode ? "SAVE MASTER PROFILE" : "SAVE TRACK PROFILE");
+        repaint();
+    }
 
     const ProfileAnalyzer::ProfileResult* getLastResult() const noexcept
     {
@@ -468,13 +482,10 @@ private:
         };
 
         drawPanel({ area.getX(), area.getY(), area.getWidth(), panelHeight },
-            "MID  |  TONAL REFERENCE (dB)", lastResult->midDb, -35.0f, 20.0f,
+            "STEREO  |  TONAL REFERENCE (dB)", lastResult->stereoDb, -35.0f, 20.0f,
             juce::Colour(0xff28c7d9));
 
-        std::array<float, ProfileAnalyzer::numBands> widthDb{};
-        for (int band = 0; band < ProfileAnalyzer::numBands; ++band)
-            widthDb[static_cast<size_t>(band)] =
-                lastResult->sideDb[static_cast<size_t>(band)] - lastResult->midDb[static_cast<size_t>(band)];
+        const auto& widthDb = lastResult->widthDb;
 
         drawPanel({ area.getX(), area.getY() + panelHeight + gap, area.getWidth(), panelHeight },
             "SIDE / MID  |  STEREO WIDTH (dB)", widthDb, -40.0f, 12.0f,
@@ -493,9 +504,11 @@ private:
             return;
         }
 
-        if (onSave && onSave(*lastResult, name, profileDescriptionEditor.getText()))
+        if (onSave && onSave(isMasterMode, *lastResult, name, profileDescriptionEditor.getText()))
         {
-            statusLabel.setText("Profile saved and added to the Master profile list.",
+            statusLabel.setText(isMasterMode
+                ? "Profile saved and added to the Master profile list."
+                : "Profile saved and added to the Track profile list.",
                 juce::dontSendNotification);
             saveButton.setEnabled(false);
         }
@@ -545,4 +558,5 @@ private:
     std::unique_ptr<ProfileAnalyzer::ProfileResult> lastResult;
     bool isAnalyzing = false;
     bool showAnalysisCharts = false;
+    bool isMasterMode = false;
 };
