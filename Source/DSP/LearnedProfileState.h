@@ -30,8 +30,11 @@ inline bool hasValidGroups(const AudioAnalyzer::SpectralProfile& profile) noexce
 
 inline void write(juce::XmlElement& node, const AudioAnalyzer::SpectralProfile& profile)
 {
-	node.setAttribute("version", 4);
+	node.setAttribute("version", 5);
 	node.setAttribute("hasSideEnergy", profile.hasSideEnergy);
+	node.setAttribute("hasSeparateStereoProfile", profile.hasSeparateStereoProfile);
+	node.setAttribute("stereoProfileValid", profile.stereoProfileValid);
+	node.setAttribute("stereoProfileHasSideEnergy", profile.stereoProfileHasSideEnergy);
 	for (int band = 0; band < AudioAnalyzer::numBands; ++band)
 	{
 		const auto index = static_cast<size_t>(band);
@@ -39,6 +42,12 @@ inline void write(juce::XmlElement& node, const AudioAnalyzer::SpectralProfile& 
 		node.setAttribute("width" + juce::String(band), static_cast<double>(profile.widthDb[index]));
 		if (profile.hasSideEnergy)
 			node.setAttribute("sideEnergy" + juce::String(band), static_cast<double>(profile.sideEnergyDb[index]));
+		if (profile.hasSeparateStereoProfile)
+		{
+			node.setAttribute("stereoSource" + juce::String(band), static_cast<double>(profile.stereoSourceDb[index]));
+			node.setAttribute("stereoWidth" + juce::String(band), static_cast<double>(profile.stereoWidthDb[index]));
+			node.setAttribute("stereoSideEnergy" + juce::String(band), static_cast<double>(profile.stereoSideEnergyDb[index]));
+		}
 	}
 	if (!hasValidGroups(profile))
 		return;
@@ -57,7 +66,7 @@ inline AudioAnalyzer::SpectralProfile read(const juce::XmlElement& node)
 {
 	AudioAnalyzer::SpectralProfile profile;
 	const int version = node.getIntAttribute("version", 0);
-	if (version != 2 && version != 3 && version != 4)
+	if (version != 2 && version != 3 && version != 4 && version != 5)
 		return profile;
 	for (int band = 0; band < AudioAnalyzer::numBands; ++band)
 	{
@@ -74,7 +83,7 @@ inline AudioAnalyzer::SpectralProfile read(const juce::XmlElement& node)
 		profile.widthDb[static_cast<size_t>(band)] = static_cast<float>(width);
 	}
 	profile.isValid = true;
-	if (version == 4 && node.getBoolAttribute("hasSideEnergy"))
+	if (version >= 4 && node.getBoolAttribute("hasSideEnergy"))
 	{
 		profile.hasSideEnergy = true;
 		for (int band = 0; band < AudioAnalyzer::numBands; ++band)
@@ -88,6 +97,30 @@ inline AudioAnalyzer::SpectralProfile read(const juce::XmlElement& node)
 				break;
 			}
 			profile.sideEnergyDb[static_cast<size_t>(band)] = static_cast<float>(value);
+		}
+	}
+	if (version >= 5 && node.getBoolAttribute("hasSeparateStereoProfile"))
+	{
+		profile.hasSeparateStereoProfile = true;
+		profile.stereoProfileValid = node.getBoolAttribute("stereoProfileValid");
+		profile.stereoProfileHasSideEnergy = node.getBoolAttribute("stereoProfileHasSideEnergy");
+		for (int band = 0; band < AudioAnalyzer::numBands; ++band)
+		{
+			const auto suffix = juce::String(band);
+			const auto sourceName = "stereoSource" + suffix;
+			const auto widthName = "stereoWidth" + suffix;
+			const auto energyName = "stereoSideEnergy" + suffix;
+			if (!node.hasAttribute(sourceName) || !node.hasAttribute(widthName) || !node.hasAttribute(energyName))
+				return {};
+			const float source = static_cast<float>(node.getDoubleAttribute(sourceName));
+			const float width = static_cast<float>(node.getDoubleAttribute(widthName));
+			const float energy = static_cast<float>(node.getDoubleAttribute(energyName));
+			if (!std::isfinite(source) || !std::isfinite(width) || !std::isfinite(energy))
+				return {};
+			const auto index = static_cast<size_t>(band);
+			profile.stereoSourceDb[index] = source;
+			profile.stereoWidthDb[index] = width;
+			profile.stereoSideEnergyDb[index] = energy;
 		}
 	}
 	if (version < 3)

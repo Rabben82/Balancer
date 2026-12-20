@@ -18,6 +18,8 @@ struct BalancerProcessParams
 	bool  bypassed = false;
 	bool  isMasterMode = false;
 	int   profileIndex = 0;
+	bool  transportPlaying = true;
+	bool  transportDiscontinuity = false;
 };
 
 class BalancerEngine
@@ -52,9 +54,9 @@ public:
 		// 1. Spara torr insignal (för klickfri bypass & Auto Gain-referens)
 		gainProcessor.captureInput(buffer);
 
-		// 2. Mata torrt ljud till AudioAnalyzer under 5-sekunders Learn
+		// 2. Mata torrt ljud till Learn-analysen.
 		if (!params.bypassed)
-			audioAnalyzer.process(buffer);
+			audioAnalyzer.process(buffer, params.transportPlaying, params.transportDiscontinuity);
 
 		// 3. Applicera Match EQ (Mid/Side) och Tilt-filter
 		if (!params.bypassed)
@@ -71,10 +73,12 @@ public:
 				params.profileIndex,
 				audioAnalyzer.isLearning());
 		}
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
 		else
 		{
 			matchProcessor.markTonalMeasurementDiscontinuity();
 		}
+#endif
 
 		// 4. Applicera Auto Gain, Output Gain och klickfri Bypass
 		gainProcessor.process(buffer, params.outputDb, params.autoGain, params.bypassed);
@@ -84,9 +88,15 @@ public:
 	// Track adaptation follows the learned profile content: Learn in progress
 	// holds the current correction, and a completed or restored profile is
 	// published as a new epoch by MatchProcessor on the audio thread.
-	void startLearn() noexcept { audioAnalyzer.startLearn(); }
-	void stopLearn() noexcept { audioAnalyzer.stopLearn(); }
+	void startLearn(bool updateStereo = true) noexcept { audioAnalyzer.startLearn(false, updateStereo); }
+	void startFullLearn(bool updateStereo = true) noexcept { audioAnalyzer.startLearn(true, updateStereo); }
+	void finishLearn() noexcept { audioAnalyzer.finishLearn(); }
+	bool stopLearn() noexcept { return audioAnalyzer.stopLearn(); }
 	bool isLearning() const noexcept { return audioAnalyzer.isLearning(); }
+	bool isFullLearn() const noexcept { return audioAnalyzer.isFullLearn(); }
+	bool isFinishingLearn() const noexcept { return audioAnalyzer.isFinishingLearn(); }
+	bool isLearnReadyToApply() const noexcept { return audioAnalyzer.isLearnReadyToApply(); }
+	double getActiveLearnSeconds() const noexcept { return audioAnalyzer.getActiveLearnSeconds(); }
 	bool hasLearnedProfile() const noexcept { return audioAnalyzer.hasLearnedProfile(); }
 	AudioAnalyzer::SpectralProfile getLearnedProfileForState() const noexcept { return audioAnalyzer.getLearnedProfileForState(); }
 	void restoreLearnedProfile(const AudioAnalyzer::SpectralProfile& profile) noexcept
@@ -121,7 +131,8 @@ public:
 			analyzedFrames, totalTrackCount);
 	}
 
-	// Diagnostik för Match Amount och Stereo Match (atomiska snapshots från audio-tråden).
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
+	// Diagnostics are only used by the regression test target.
 	float getMatchAmountPct() const noexcept { return matchProcessor.getMatchAmountPct(); }
     float getMatchEqLrResponseDifferenceDb() const noexcept { return matchProcessor.getMatchEqLrResponseDifferenceDb(); }
 	float getStereoLowCorrectionDb() const noexcept { return matchProcessor.getStereoLowCorrectionDb(); }
@@ -167,6 +178,8 @@ public:
         matchProcessor.copyMidSideSignalDiagnostics(midInputDb, midOutputDb, sideInputDb, sideOutputDb);
     }
 
+#endif
+
 	// Mätare & Auto Gain-status till UI
 	float getInputLevelL() const noexcept { return gainProcessor.getInputLevelL(); }
 	float getInputLevelR() const noexcept { return gainProcessor.getInputLevelR(); }
@@ -175,6 +188,9 @@ public:
 	float getAutoGainCompDb() const noexcept { return gainProcessor.getAutoGainCompDb(); }
 
 private:
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
+	friend struct ProfileSelectionTestAccess;
+#endif
 	GainProcessor  gainProcessor;
 	AudioAnalyzer  audioAnalyzer;
 	ProfileManager profileManager;

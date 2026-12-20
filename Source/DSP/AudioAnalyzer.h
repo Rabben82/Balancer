@@ -17,6 +17,8 @@ public:
 	void run() override;
 
 private:
+	// Without an active Learn there is no queued audio; startLearn() wakes the worker.
+	static constexpr int idleWaitMs = 50;
 	AudioAnalyzer& owner;
 };
 
@@ -26,7 +28,7 @@ class AudioAnalyzer
 	friend struct AudioAnalyzerTestAccess;
 
 public:
-	enum class LearnResult : int { Idle = 0, Listening = 1, Succeeded = 2, FailedNoSignal = 3, FailedOverrun = 4 };
+	enum class LearnResult : int { Idle = 0, Listening = 1, Succeeded = 2, FailedNoSignal = 3, FailedOverrun = 4, FailedInvalidData = 5 };
 
 	static constexpr int fftOrder = 15;                  // 2^15 = 32768 samples
 	static constexpr int fftSize = 1 << fftOrder;       // 32768
@@ -44,6 +46,12 @@ public:
 		std::array<float, numBands> widthDb{};
 		std::array<float, numBands> sideEnergyDb{};
 		bool hasSideEnergy = false;
+		std::array<float, numBands> stereoSourceDb{};
+		std::array<float, numBands> stereoWidthDb{};
+		std::array<float, numBands> stereoSideEnergyDb{};
+		bool hasSeparateStereoProfile = false;
+		bool stereoProfileValid = false;
+		bool stereoProfileHasSideEnergy = false;
 		std::array<float, spectralGroups> groupBin{};
 		std::array<float, spectralGroups> groupWeight{};
 		float groupSampleRate = 0.0f;
@@ -88,35 +96,49 @@ public:
 		captureCompleteEpoch.store(noEpoch, std::memory_order_release);
 	}
 
-	void startLearn() noexcept
+	void startLearn(bool full = false, bool updateStereo = true) noexcept
 	{
 		// UI-tråden begär en ny analys. Alla analysbuffertar nollställs sedan
 		// av process()-tråden, som ensam äger dem.
 		progress.store(0.0f, std::memory_order_relaxed);
+		fullLearn.store(full, std::memory_order_relaxed);
+		learnUpdatesStereo.store(updateStereo, std::memory_order_relaxed);
+		finishRequestedEpoch.store(noEpoch, std::memory_order_relaxed);
 		// Behåll en tidigare giltig profil tills en ny Learn har lyckats.
 		learnResult.store(static_cast<int>(LearnResult::Listening), std::memory_order_release);
 		captureCompleteEpoch.store(noEpoch, std::memory_order_release);
 		learnEpoch.fetch_add(1u, std::memory_order_acq_rel);
 		startRequested.store(true, std::memory_order_release);
 		state.store(static_cast<int>(State::Listening), std::memory_order_release);
+		worker.notify();
 	}
 
-	void stopLearn() noexcept
+	void finishLearn() noexcept
 	{
-		if (isLearning())
+		if (isLearning() && fullLearn.load(std::memory_order_acquire))
+			finishRequestedEpoch.store(learnEpoch.load(std::memory_order_acquire), std::memory_order_release);
+	}
+
+	bool stopLearn() noexcept
+	{
+		int expected = static_cast<int>(State::Listening);
+		if (state.compare_exchange_strong(expected, static_cast<int>(State::Idle),
+		                                  std::memory_order_acq_rel))
 		{
 			// Ta även bort en startbegäran som ännu inte hunnit behandlas av audio-tråden.
 			startRequested.store(false, std::memory_order_release);
 			const auto restoreEpoch = learnEpoch.fetch_add(1u, std::memory_order_acq_rel) + 1u;
 			discardLearnProfilesBeforeEpoch.store(restoreEpoch, std::memory_order_release);
 			captureCompleteEpoch.store(noEpoch, std::memory_order_release);
-			state.store(static_cast<int>(State::Idle), std::memory_order_release);
 			learnResult.store(static_cast<int>(LearnResult::Idle), std::memory_order_release);
 			progress.store(0.0f, std::memory_order_relaxed);
+			return true;
 		}
+		return false;
 	}
 
-	void process(const juce::AudioBuffer<float>& buffer)
+	void process(const juce::AudioBuffer<float>& buffer, bool transportPlaying = true,
+	             bool discontinuity = false)
 	{
 		consumePendingRestore();
 		consumePendingLearnProfile();
@@ -126,11 +148,26 @@ public:
 			&& isLearning())
 		{
 			capturedSamples = 0;
+			++audioSegment;
+			audioWasPaused = false;
 		}
 
 		if (state.load(std::memory_order_acquire) != static_cast<int>(State::Listening))
 			return;
 		const uint32_t epoch = learnEpoch.load(std::memory_order_acquire);
+		const bool full = fullLearn.load(std::memory_order_acquire);
+		if (full && finishRequestedEpoch.load(std::memory_order_acquire) == epoch)
+			return;
+		if (full && !transportPlaying)
+		{
+			audioWasPaused = true;
+			return;
+		}
+		if (full && (audioWasPaused || discontinuity))
+		{
+			++audioSegment;
+			audioWasPaused = false;
+		}
 
 		const int numChannels = buffer.getNumChannels();
 		const int numSamples = buffer.getNumSamples();
@@ -139,19 +176,21 @@ public:
 
 		const float* left = buffer.getReadPointer(0);
 		const float* right = numChannels > 1 ? buffer.getReadPointer(1) : left;
-		if (capturedSamples >= totalTargetSamples)
+		if (!full && capturedSamples >= totalTargetSamples)
 			return;
 
-		const int samplesToCapture = juce::jmin(numSamples, totalTargetSamples - capturedSamples);
+		const int samplesToCapture = full ? numSamples
+			: juce::jmin(numSamples, totalTargetSamples - static_cast<int>(capturedSamples));
 		const auto writeIndex = audioQueueWriteIndex;
 		const auto readIndex = audioQueueReadIndex.load(std::memory_order_acquire);
 		if (writeIndex - readIndex + static_cast<uint32_t>(samplesToCapture) > sampleQueueCapacity)
 		{
+			int expected = static_cast<int>(State::Listening);
 			if (epoch == learnEpoch.load(std::memory_order_acquire)
-				&& state.load(std::memory_order_acquire) == static_cast<int>(State::Listening))
+				&& state.compare_exchange_strong(expected, static_cast<int>(State::Learned),
+				                                 std::memory_order_acq_rel))
 			{
 				captureCompleteEpoch.store(noEpoch, std::memory_order_release);
-				state.store(static_cast<int>(State::Learned), std::memory_order_release);
 				learnResult.store(static_cast<int>(LearnResult::FailedOverrun), std::memory_order_release);
 				progress.store(0.0f, std::memory_order_relaxed);
 			}
@@ -167,6 +206,7 @@ public:
 			sample.mid = 0.5f * (l + r);
 			sample.side = 0.5f * (l - r);
 			sample.epoch = epoch;
+			sample.segment = audioSegment;
 			++nextWrite;
 		}
 		audioQueueWriteIndex = nextWrite;
@@ -176,17 +216,21 @@ public:
 		if (epoch == learnEpoch.load(std::memory_order_acquire)
 			&& state.load(std::memory_order_acquire) == static_cast<int>(State::Listening))
 		{
-			const float p = juce::jlimit(0.0f, 1.0f,
-				static_cast<float>(capturedSamples) / static_cast<float>(juce::jmax(1, totalTargetSamples)));
-			progress.store(p, std::memory_order_relaxed);
-			if (capturedSamples >= totalTargetSamples)
-				captureCompleteEpoch.store(epoch, std::memory_order_release);
+			if (!full)
+			{
+				const float p = juce::jlimit(0.0f, 1.0f,
+					static_cast<float>(capturedSamples) / static_cast<float>(juce::jmax(1, totalTargetSamples)));
+				progress.store(p, std::memory_order_relaxed);
+				if (capturedSamples >= totalTargetSamples)
+					captureCompleteEpoch.store(epoch, std::memory_order_release);
+			}
 		}
 	}
 
 	bool isLearning() const noexcept
 	{
-		return state.load(std::memory_order_acquire) == static_cast<int>(State::Listening);
+		const auto current = static_cast<State>(state.load(std::memory_order_acquire));
+		return current == State::Listening || current == State::Applying;
 	}
 
 	bool hasLearnedProfile() const noexcept
@@ -197,6 +241,28 @@ public:
 	float getLearnProgress() const noexcept
 	{
 		return progress.load(std::memory_order_relaxed);
+	}
+
+	bool isFullLearn() const noexcept { return fullLearn.load(std::memory_order_acquire); }
+	bool isFinishingLearn() const noexcept
+	{
+		return isLearning() && finishRequestedEpoch.load(std::memory_order_acquire)
+			== learnEpoch.load(std::memory_order_acquire);
+	}
+	bool isLearnReadyToApply() const noexcept
+	{
+		const auto sequence = learnProfileSequence.load(std::memory_order_acquire);
+		return isFinishingLearn() && (sequence & 1u) == 0u
+			&& sequence != learnProfileConsumedSequence.load(std::memory_order_acquire)
+			&& learnProfileEpoch.load(std::memory_order_relaxed) == learnEpoch.load(std::memory_order_acquire);
+	}
+	double getActiveLearnSeconds() const noexcept
+	{
+		const auto snapshot = activeFrameSnapshot.load(std::memory_order_acquire);
+		if (static_cast<uint32_t>(snapshot >> 32) != learnEpoch.load(std::memory_order_acquire))
+			return 0.0;
+		return static_cast<double>(static_cast<uint32_t>(snapshot)) * hopSize
+			/ configuredSampleRate.load(std::memory_order_relaxed);
 	}
 
 	LearnResult getLearnResult() const noexcept
@@ -222,10 +288,17 @@ public:
 		SpectralProfile snapshot;
 		if (readPendingRestore(snapshot))
 			return snapshot;
-		if (readPendingLearnProfile(snapshot) && snapshot.isValid)
-			return snapshot;
 		if (!profileReady.load(std::memory_order_acquire))
+		{
+			SpectralProfile pending;
+			bool updatesStereo = true;
+			if (readPendingLearnProfile(pending, nullptr, nullptr, &updatesStereo) && pending.isValid)
+			{
+				mergeStereoProfile(pending, snapshot, updatesStereo);
+				return pending;
+			}
 			return snapshot;
+		}
 
 		for (;;)
 		{
@@ -239,8 +312,14 @@ public:
 				snapshot.stereoDb[index] = persistedStereoDb[index].load(std::memory_order_relaxed);
 				snapshot.widthDb[index] = persistedWidthDb[index].load(std::memory_order_relaxed);
 				snapshot.sideEnergyDb[index] = persistedSideEnergyDb[index].load(std::memory_order_relaxed);
+				snapshot.stereoSourceDb[index] = persistedStereoSourceDb[index].load(std::memory_order_relaxed);
+				snapshot.stereoWidthDb[index] = persistedStereoWidthDb[index].load(std::memory_order_relaxed);
+				snapshot.stereoSideEnergyDb[index] = persistedStereoSideEnergyDb[index].load(std::memory_order_relaxed);
 			}
 			snapshot.hasSideEnergy = persistedHasSideEnergy.load(std::memory_order_relaxed);
+			snapshot.hasSeparateStereoProfile = persistedSeparateStereo.load(std::memory_order_relaxed);
+			snapshot.stereoProfileValid = persistedStereoValid.load(std::memory_order_relaxed);
+			snapshot.stereoProfileHasSideEnergy = persistedStereoHasEnergy.load(std::memory_order_relaxed);
 			snapshot.hasGroupWeights = persistedHasGroupWeights.load(std::memory_order_relaxed);
 			snapshot.groupSampleRate = persistedGroupSampleRate.load(std::memory_order_relaxed);
 			if (snapshot.hasGroupWeights)
@@ -259,6 +338,13 @@ public:
 		}
 		snapshot.isValid = true;
 		snapshot.revision = profileRevision.load(std::memory_order_acquire);
+		SpectralProfile pending;
+		bool updatesStereo = true;
+		if (readPendingLearnProfile(pending, nullptr, nullptr, &updatesStereo) && pending.isValid)
+		{
+			mergeStereoProfile(pending, snapshot, updatesStereo);
+			return pending;
+		}
 		return snapshot;
 	}
 
@@ -273,8 +359,14 @@ public:
 			restoreStereoDb[index].store(profile.stereoDb[index], std::memory_order_relaxed);
 			restoreWidthDb[index].store(profile.widthDb[index], std::memory_order_relaxed);
 			restoreSideEnergyDb[index].store(profile.sideEnergyDb[index], std::memory_order_relaxed);
+			restoreStereoSourceDb[index].store(profile.stereoSourceDb[index], std::memory_order_relaxed);
+			restoreStereoWidthDb[index].store(profile.stereoWidthDb[index], std::memory_order_relaxed);
+			restoreStereoSideEnergyDb[index].store(profile.stereoSideEnergyDb[index], std::memory_order_relaxed);
 		}
 		restoreHasSideEnergy.store(profile.hasSideEnergy, std::memory_order_relaxed);
+		restoreSeparateStereo.store(profile.hasSeparateStereoProfile, std::memory_order_relaxed);
+		restoreStereoValid.store(profile.stereoProfileValid, std::memory_order_relaxed);
+		restoreStereoHasEnergy.store(profile.stereoProfileHasSideEnergy, std::memory_order_relaxed);
 		restoreHasGroupWeights.store(profile.hasGroupWeights, std::memory_order_relaxed);
 		restoreGroupSampleRate.store(profile.groupSampleRate, std::memory_order_relaxed);
 		for (int group = 0; group < spectralGroups; ++group)
@@ -306,14 +398,45 @@ public:
 	}
 
 private:
-	enum class State : int { Idle = 0, Listening = 1, Learned = 2 };
+	enum class State : int { Idle = 0, Listening = 1, Learned = 2, Applying = 3 };
 
 	struct QueuedSample
 	{
 		float mid = 0.0f;
 		float side = 0.0f;
 		uint32_t epoch = noEpoch;
+		uint32_t segment = 0;
 	};
+
+	static void mergeStereoProfile(SpectralProfile& next, const SpectralProfile& previous,
+	                               bool updatesStereo) noexcept
+	{
+		next.hasSeparateStereoProfile = true;
+		if (updatesStereo)
+		{
+			next.stereoProfileValid = next.isValid;
+			next.stereoProfileHasSideEnergy = next.hasSideEnergy;
+			next.stereoSourceDb = next.stereoDb;
+			next.stereoWidthDb = next.widthDb;
+			next.stereoSideEnergyDb = next.sideEnergyDb;
+		}
+		else if (previous.hasSeparateStereoProfile)
+		{
+			next.stereoProfileValid = previous.stereoProfileValid;
+			next.stereoProfileHasSideEnergy = previous.stereoProfileHasSideEnergy;
+			next.stereoSourceDb = previous.stereoSourceDb;
+			next.stereoWidthDb = previous.stereoWidthDb;
+			next.stereoSideEnergyDb = previous.stereoSideEnergyDb;
+		}
+		else
+		{
+			next.stereoProfileValid = previous.isValid;
+			next.stereoProfileHasSideEnergy = previous.hasSideEnergy;
+			next.stereoSourceDb = previous.stereoDb;
+			next.stereoWidthDb = previous.widthDb;
+			next.stereoSideEnergyDb = previous.sideEnergyDb;
+		}
+	}
 
 	bool readPendingRestore(SpectralProfile& profile, uint64_t* observedSequence = nullptr) const noexcept
 	{
@@ -326,8 +449,14 @@ private:
 			profile.stereoDb[index] = restoreStereoDb[index].load(std::memory_order_relaxed);
 			profile.widthDb[index] = restoreWidthDb[index].load(std::memory_order_relaxed);
 			profile.sideEnergyDb[index] = restoreSideEnergyDb[index].load(std::memory_order_relaxed);
+			profile.stereoSourceDb[index] = restoreStereoSourceDb[index].load(std::memory_order_relaxed);
+			profile.stereoWidthDb[index] = restoreStereoWidthDb[index].load(std::memory_order_relaxed);
+			profile.stereoSideEnergyDb[index] = restoreStereoSideEnergyDb[index].load(std::memory_order_relaxed);
 		}
 		profile.hasSideEnergy = restoreHasSideEnergy.load(std::memory_order_relaxed);
+		profile.hasSeparateStereoProfile = restoreSeparateStereo.load(std::memory_order_relaxed);
+		profile.stereoProfileValid = restoreStereoValid.load(std::memory_order_relaxed);
+		profile.stereoProfileHasSideEnergy = restoreStereoHasEnergy.load(std::memory_order_relaxed);
 		profile.hasGroupWeights = restoreHasGroupWeights.load(std::memory_order_relaxed);
 		profile.groupSampleRate = restoreGroupSampleRate.load(std::memory_order_relaxed);
 		if (profile.hasGroupWeights)
@@ -352,7 +481,8 @@ private:
 	}
 
 	bool readPendingLearnProfile(SpectralProfile& profile, uint64_t* observedSequence = nullptr,
-		uint32_t* observedEpoch = nullptr) const noexcept
+		uint32_t* observedEpoch = nullptr, bool* observedUpdatesStereo = nullptr,
+		LearnResult* observedFailure = nullptr) const noexcept
 	{
 		const auto before = learnProfileSequence.load(std::memory_order_acquire);
 		if ((before & 1u) != 0u || before == learnProfileConsumedSequence.load(std::memory_order_acquire))
@@ -379,8 +509,12 @@ private:
 		}
 		profile.isValid = learnProfileValid.load(std::memory_order_relaxed);
 		const auto epoch = learnProfileEpoch.load(std::memory_order_relaxed);
+		const bool updatesStereo = learnProfileUpdatesStereo.load(std::memory_order_relaxed);
+		const auto failure = static_cast<LearnResult>(learnProfileFailure.load(std::memory_order_relaxed));
 		const auto after = learnProfileSequence.load(std::memory_order_acquire);
 		if (before != after || (after & 1u) != 0u
+			|| epoch != learnEpoch.load(std::memory_order_acquire)
+			|| !isLearning()
 			|| epoch < discardLearnProfilesBeforeEpoch.load(std::memory_order_acquire))
 			return false;
 		profile.revision = profileRevision.load(std::memory_order_acquire) + 1u;
@@ -390,6 +524,10 @@ private:
 			*observedSequence = after;
 		if (observedEpoch != nullptr)
 			*observedEpoch = epoch;
+		if (observedUpdatesStereo != nullptr)
+			*observedUpdatesStereo = updatesStereo;
+		if (observedFailure != nullptr)
+			*observedFailure = failure;
 		return true;
 	}
 
@@ -434,29 +572,37 @@ private:
 		SpectralProfile learned;
 		uint64_t sequence = 0;
 		uint32_t profileEpoch = noEpoch;
-		if (!readPendingLearnProfile(learned, &sequence, &profileEpoch))
+		bool updatesStereo = true;
+		LearnResult failure = LearnResult::FailedNoSignal;
+		if (!readPendingLearnProfile(learned, &sequence, &profileEpoch, &updatesStereo, &failure))
+			return;
+		int expected = static_cast<int>(State::Listening);
+		if (profileEpoch != learnEpoch.load(std::memory_order_acquire)
+			|| !state.compare_exchange_strong(expected, static_cast<int>(State::Applying),
+			                                  std::memory_order_acq_rel))
 			return;
 
 		if (learned.isValid)
 		{
+			mergeStereoProfile(learned, completedProfile, updatesStereo);
 			learned.revision = profileRevision.fetch_add(1u, std::memory_order_acq_rel) + 1u;
 			completedProfile = learned;
 			persistProfile(learned);
 			profileReady.store(true, std::memory_order_release);
 		}
 		learnProfileConsumedSequence.store(sequence, std::memory_order_release);
-		const bool newerLearnInProgress = profileEpoch != learnEpoch.load(std::memory_order_acquire)
-			&& isLearning();
-		if (!newerLearnInProgress)
+		expected = static_cast<int>(State::Applying);
+		if (profileEpoch == learnEpoch.load(std::memory_order_acquire)
+			&& state.compare_exchange_strong(expected, static_cast<int>(State::Learned),
+			                                 std::memory_order_acq_rel))
 		{
 			progress.store(1.0f, std::memory_order_relaxed);
-			state.store(static_cast<int>(State::Learned), std::memory_order_release);
-			learnResult.store(static_cast<int>(learned.isValid
-				? LearnResult::Succeeded : LearnResult::FailedNoSignal), std::memory_order_release);
+			learnResult.store(static_cast<int>(learned.isValid ? LearnResult::Succeeded : failure),
+			                  std::memory_order_release);
 		}
 	}
 
-	void publishLearnedProfile(const SpectralProfile& profile, uint32_t epoch) noexcept
+	void publishLearnedProfile(const SpectralProfile& profile, uint32_t epoch, LearnResult failure) noexcept
 	{
 		learnProfileSequence.fetch_add(1u, std::memory_order_acq_rel);
 		for (int band = 0; band < numBands; ++band)
@@ -480,6 +626,8 @@ private:
 			}
 		}
 		learnProfileEpoch.store(epoch, std::memory_order_relaxed);
+		learnProfileUpdatesStereo.store(workerUpdatesStereo, std::memory_order_relaxed);
+		learnProfileFailure.store(static_cast<int>(failure), std::memory_order_relaxed);
 		learnProfileSequence.fetch_add(1u, std::memory_order_release);
 	}
 
@@ -487,9 +635,16 @@ private:
 	{
 		if (workerEpoch == noEpoch
 			|| workerFinalizedEpoch == workerEpoch
-			|| collectedSamples < workerTargetSamples
-			|| captureCompleteEpoch.load(std::memory_order_acquire) != workerEpoch
 			|| state.load(std::memory_order_acquire) != static_cast<int>(State::Listening))
+			return false;
+		if (workerFull)
+		{
+			if (!workerFinishCaptured
+				|| audioQueueReadIndex.load(std::memory_order_acquire) != workerFinishIndex)
+				return false;
+		}
+		else if (collectedSamples < workerTargetSamples
+			|| captureCompleteEpoch.load(std::memory_order_acquire) != workerEpoch)
 			return false;
 
 		finalizeProfile(workerEpoch);
@@ -502,7 +657,17 @@ private:
 		workerFinalizedEpoch = noEpoch;
 		workerSampleRate = configuredSampleRate.load(std::memory_order_acquire);
 		workerTargetSamples = static_cast<int>(workerSampleRate * 5.0);
-		computeBinToBandMapping(workerSampleRate);
+		workerFull = fullLearn.load(std::memory_order_acquire);
+		workerUpdatesStereo = learnUpdatesStereo.load(std::memory_order_acquire);
+		workerFinishCaptured = false;
+		workerInvalidData = false;
+		workerSegment = noEpoch;
+		segmentSamples = 0;
+		if (mappedSampleRate != workerSampleRate)
+		{
+			computeBinToBandMapping(workerSampleRate);
+			mappedSampleRate = workerSampleRate;
+		}
 		ringMid.fill(0.0f);
 		ringSide.fill(0.0f);
 		writePos = 0;
@@ -522,7 +687,14 @@ private:
 			resetWorkerState(currentEpoch);
 
 		uint32_t readIndex = audioQueueReadIndex.load(std::memory_order_relaxed);
-		const uint32_t writeIndex = audioQueueWritePublished.load(std::memory_order_acquire);
+		if (workerFull && !workerFinishCaptured
+			&& finishRequestedEpoch.load(std::memory_order_acquire) == workerEpoch)
+		{
+			workerFinishIndex = audioQueueWritePublished.load(std::memory_order_acquire);
+			workerFinishCaptured = true;
+		}
+		const uint32_t writeIndex = workerFinishCaptured ? workerFinishIndex
+			: audioQueueWritePublished.load(std::memory_order_acquire);
 		if (readIndex == writeIndex)
 			return finalizeIfReady();
 
@@ -539,17 +711,28 @@ private:
 
 			if (sample.epoch == workerEpoch
 				&& state.load(std::memory_order_acquire) == static_cast<int>(State::Listening)
-				&& collectedSamples < workerTargetSamples)
+				&& workerFinalizedEpoch != workerEpoch
+				&& (workerFull || collectedSamples < workerTargetSamples))
 			{
+				if (!std::isfinite(sample.mid) || !std::isfinite(sample.side))
+					workerInvalidData = true;
+				if (sample.segment != workerSegment)
+				{
+					workerSegment = sample.segment;
+					writePos = 0;
+					samplesSinceLastHop = 0;
+					segmentSamples = 0;
+				}
 				ringMid[static_cast<size_t>(writePos)] = sample.mid;
 				ringSide[static_cast<size_t>(writePos)] = sample.side;
 				writePos = (writePos + 1) & (fftSize - 1);
 				++samplesSinceLastHop;
 				++collectedSamples;
+				++segmentSamples;
 				if (samplesSinceLastHop >= hopSize)
 				{
 					samplesSinceLastHop = 0;
-					if (collectedSamples >= fftSize)
+					if (segmentSamples >= fftSize && !workerInvalidData)
 						analyzeCurrentFrame();
 				}
 			}
@@ -597,8 +780,14 @@ private:
 			persistedStereoDb[index].store(profile.stereoDb[index], std::memory_order_relaxed);
 			persistedWidthDb[index].store(profile.widthDb[index], std::memory_order_relaxed);
 			persistedSideEnergyDb[index].store(profile.sideEnergyDb[index], std::memory_order_relaxed);
+			persistedStereoSourceDb[index].store(profile.stereoSourceDb[index], std::memory_order_relaxed);
+			persistedStereoWidthDb[index].store(profile.stereoWidthDb[index], std::memory_order_relaxed);
+			persistedStereoSideEnergyDb[index].store(profile.stereoSideEnergyDb[index], std::memory_order_relaxed);
 		}
 		persistedHasSideEnergy.store(profile.hasSideEnergy, std::memory_order_relaxed);
+		persistedSeparateStereo.store(profile.hasSeparateStereoProfile, std::memory_order_relaxed);
+		persistedStereoValid.store(profile.stereoProfileValid, std::memory_order_relaxed);
+		persistedStereoHasEnergy.store(profile.stereoProfileHasSideEnergy, std::memory_order_relaxed);
 		persistedHasGroupWeights.store(profile.hasGroupWeights, std::memory_order_relaxed);
 		persistedGroupSampleRate.store(profile.groupSampleRate, std::memory_order_relaxed);
 		if (profile.hasGroupWeights)
@@ -722,6 +911,10 @@ private:
 		}
 
 		++analyzedFrames;
+		if (workerFull)
+			activeFrameSnapshot.store((static_cast<uint64_t>(workerEpoch) << 32)
+				| static_cast<uint32_t>(std::min<int64_t>(analyzedFrames, UINT32_MAX)),
+				std::memory_order_release);
 	}
 
 	void finalizeProfile(uint32_t epoch)
@@ -733,7 +926,7 @@ private:
 
 		SpectralProfile result;
 
-		if (analyzedFrames > 0)
+		if (analyzedFrames > 0 && !workerInvalidData)
 		{
 			result.hasSideEnergy = true;
 			const double invFrames = 1.0 / static_cast<double>(analyzedFrames);
@@ -786,7 +979,14 @@ private:
 				}
 			}
 			result.hasGroupWeights = result.hasGroupWeights && hasValidGroupWeights(result);
-			result.isValid = true;
+			result.isValid = std::all_of(result.stereoDb.begin(), result.stereoDb.end(),
+				[](float v) { return std::isfinite(v); })
+				&& std::all_of(result.widthDb.begin(), result.widthDb.end(),
+					[](float v) { return std::isfinite(v); })
+				&& std::all_of(result.sideEnergyDb.begin(), result.sideEnergyDb.end(),
+					[](float v) { return std::isfinite(v); });
+			if (!result.isValid)
+				workerInvalidData = true;
 		}
 		else
 		{
@@ -798,12 +998,14 @@ private:
 		if (epoch != learnEpoch.load(std::memory_order_acquire)
 			|| state.load(std::memory_order_acquire) != static_cast<int>(State::Listening))
 			return;
-		publishLearnedProfile(result, epoch);
+		publishLearnedProfile(result, epoch,
+			workerInvalidData ? LearnResult::FailedInvalidData : LearnResult::FailedNoSignal);
 	}
 
 	int totalTargetSamples = 220500;
 	std::atomic<double> configuredSampleRate{ 44100.0 };
 	double workerSampleRate = 44100.0;
+	double mappedSampleRate = 0.0;
 	int workerTargetSamples = 220500;
 
 	juce::dsp::FFT fft;
@@ -813,14 +1015,17 @@ private:
 	uint32_t audioQueueWriteIndex = 0;
 	std::atomic<uint32_t> audioQueueWritePublished{ 0 };
 	std::atomic<uint32_t> audioQueueReadIndex{ 0 };
-	int capturedSamples = 0;
+	int64_t capturedSamples = 0;
+	uint32_t audioSegment = 0;
+	bool audioWasPaused = false;
 
 	std::array<float, fftSize> ringMid{};
 	std::array<float, fftSize> ringSide{};
 	int writePos = 0;
 	int samplesSinceLastHop = 0;
-	int collectedSamples = 0;
-	int analyzedFrames = 0;
+	int64_t collectedSamples = 0;
+	int64_t segmentSamples = 0;
+	int64_t analyzedFrames = 0;
 
 	std::array<float, fftSize * 2> fftDataMid{};
 	std::array<float, fftSize * 2> fftDataSide{};
@@ -840,6 +1045,10 @@ private:
 	std::atomic<int>   state{ static_cast<int>(State::Idle) };
 	std::atomic<bool>  startRequested{ false };
 	std::atomic<float> progress{ 0.0f };
+	std::atomic<bool> fullLearn{ false };
+	std::atomic<bool> learnUpdatesStereo{ true };
+	std::atomic<uint64_t> activeFrameSnapshot{ 0 };
+	std::atomic<uint32_t> finishRequestedEpoch{ noEpoch };
 	std::atomic<bool>  profileReady{ false };
 	std::atomic<uint32_t> learnEpoch{ 0 };
 	std::atomic<uint32_t> discardLearnProfilesBeforeEpoch{ 0 };
@@ -847,10 +1056,22 @@ private:
 	std::atomic<bool> analysisWorkerPaused{ false };
 	uint32_t workerEpoch = noEpoch;
 	uint32_t workerFinalizedEpoch = noEpoch;
+	uint32_t workerSegment = noEpoch;
+	uint32_t workerFinishIndex = 0;
+	bool workerFull = false;
+	bool workerUpdatesStereo = true;
+	bool workerFinishCaptured = false;
+	bool workerInvalidData = false;
 	std::array<std::atomic<float>, numBands> persistedStereoDb{};
 	std::array<std::atomic<float>, numBands> persistedWidthDb{};
 	std::array<std::atomic<float>, numBands> persistedSideEnergyDb{};
+	std::array<std::atomic<float>, numBands> persistedStereoSourceDb{};
+	std::array<std::atomic<float>, numBands> persistedStereoWidthDb{};
+	std::array<std::atomic<float>, numBands> persistedStereoSideEnergyDb{};
 	std::atomic<bool> persistedHasSideEnergy{ false };
+	std::atomic<bool> persistedSeparateStereo{ false };
+	std::atomic<bool> persistedStereoValid{ false };
+	std::atomic<bool> persistedStereoHasEnergy{ false };
 	std::array<std::atomic<float>, spectralGroups> persistedGroupBin{};
 	std::array<std::atomic<float>, spectralGroups> persistedGroupWeight{};
 	std::atomic<float> persistedGroupSampleRate{ 0.0f };
@@ -863,7 +1084,13 @@ private:
 	std::array<std::atomic<float>, numBands> restoreStereoDb{};
 	std::array<std::atomic<float>, numBands> restoreWidthDb{};
 	std::array<std::atomic<float>, numBands> restoreSideEnergyDb{};
+	std::array<std::atomic<float>, numBands> restoreStereoSourceDb{};
+	std::array<std::atomic<float>, numBands> restoreStereoWidthDb{};
+	std::array<std::atomic<float>, numBands> restoreStereoSideEnergyDb{};
 	std::atomic<bool> restoreHasSideEnergy{ false };
+	std::atomic<bool> restoreSeparateStereo{ false };
+	std::atomic<bool> restoreStereoValid{ false };
+	std::atomic<bool> restoreStereoHasEnergy{ false };
 	std::array<std::atomic<float>, spectralGroups> restoreGroupBin{};
 	std::array<std::atomic<float>, spectralGroups> restoreGroupWeight{};
 	std::atomic<float> restoreGroupSampleRate{ 0.0f };
@@ -879,6 +1106,8 @@ private:
 	std::atomic<bool> learnProfileHasGroupWeights{ false };
 	std::atomic<bool> learnProfileValid{ false };
 	std::atomic<uint32_t> learnProfileEpoch{ noEpoch };
+	std::atomic<bool> learnProfileUpdatesStereo{ true };
+	std::atomic<int> learnProfileFailure{ static_cast<int>(LearnResult::FailedNoSignal) };
 	std::atomic<uint64_t> learnProfileSequence{ 0u };
 	std::atomic<uint64_t> learnProfileConsumedSequence{ 0u };
 	std::atomic<int>   learnResult{ static_cast<int>(LearnResult::Idle) };
@@ -896,6 +1125,6 @@ inline void AudioAnalyzerWorker::run()
 	{
 		if (owner.analysisWorkerPaused.load(std::memory_order_acquire)
 			|| !owner.processWorkerSamples())
-			wait(1);
+			wait(owner.isLearning() ? 1 : idleWaitMs);
 	}
 }

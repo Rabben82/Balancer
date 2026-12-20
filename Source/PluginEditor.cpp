@@ -1,5 +1,56 @@
 #include "PluginEditor.h"
 
+void BalancerAudioProcessorEditor::LearnButton::mouseDown(const juce::MouseEvent& event)
+{
+	popupGesture = event.mods.isPopupMenu();
+	if (!popupGesture)
+		TextButton::mouseDown(event);
+}
+
+void BalancerAudioProcessorEditor::LearnButton::mouseUp(const juce::MouseEvent& event)
+{
+	if (popupGesture)
+	{
+		popupGesture = false;
+		if (isEnabled() && getLocalBounds().contains(event.getPosition()) && onShowMenu)
+			onShowMenu();
+		return;
+	}
+	TextButton::mouseUp(event);
+}
+
+bool BalancerAudioProcessorEditor::LearnButton::keyPressed(const juce::KeyPress& key)
+{
+	if (isEnabled() && key.isKeyCode(juce::KeyPress::F10Key) && key.getModifiers().isShiftDown())
+	{
+		if (onShowMenu)
+			onShowMenu();
+		return true;
+	}
+	return TextButton::keyPressed(key);
+}
+
+std::unique_ptr<juce::AccessibilityHandler>
+BalancerAudioProcessorEditor::LearnButton::createAccessibilityHandler()
+{
+	struct Handler : juce::AccessibilityHandler
+	{
+		Handler(LearnButton& button, juce::AccessibilityActions actions)
+			: AccessibilityHandler(button, juce::AccessibilityRole::button, std::move(actions)), owner(button) {}
+		juce::AccessibleState getCurrentState() const override
+		{
+			auto state = AccessibilityHandler::getCurrentState().withExpandable();
+			return owner.menuOpen ? state.withExpanded() : state.withCollapsed();
+		}
+		LearnButton& owner;
+	};
+	juce::AccessibilityActions actions;
+	actions.addAction(juce::AccessibilityActionType::press, [this] { if (isEnabled()) triggerClick(); });
+	actions.addAction(juce::AccessibilityActionType::showMenu, [this]
+		{ if (isEnabled() && onShowMenu) onShowMenu(); });
+	return std::make_unique<Handler>(*this, std::move(actions));
+}
+
 BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcessor& processor)
 	: AudioProcessorEditor(&processor),
 	audioProcessor(processor)
@@ -9,8 +60,7 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	auto& apvts = audioProcessor.getParameters();
 
 	// Läs in sparat Track/Master-läge och vald profil från APVTS state.
-	isMasterMode = (bool)apvts.state.getProperty(BalancerAudioProcessor::masterModeProp, false);
-	const int savedProfileIndex = (int)apvts.state.getProperty(BalancerAudioProcessor::profileIndexProp, 0);
+	isMasterMode = audioProcessor.getMasterMode();
 
 	// A/B-state ägs av processorn och återställs från DAW-sessionens plugin-state.
 	audioProcessor.initializeABStates();
@@ -28,7 +78,6 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 		{
 			isMasterMode = false;
 			audioProcessor.setMasterMode(false);
-			audioProcessor.setProfileIndex(0);
 			trackModeButton.setToggleState(true, juce::dontSendNotification);
 			masterModeButton.setToggleState(false, juce::dontSendNotification);
 			updateProfileList();
@@ -39,7 +88,6 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 		{
 			isMasterMode = true;
 			audioProcessor.setMasterMode(true);
-			audioProcessor.setProfileIndex(0);
 			trackModeButton.setToggleState(false, juce::dontSendNotification);
 			masterModeButton.setToggleState(true, juce::dontSendNotification);
 			updateProfileList();
@@ -65,13 +113,14 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	addAndMakeVisible(abButton);
 
 	// --- REFERENCE PROFILE ---
+	profileComboBox.setJustificationType(juce::Justification::centred);
 	updateProfileList();
-	if (savedProfileIndex >= 0 && savedProfileIndex < profileComboBox.getNumItems())
-		profileComboBox.setSelectedItemIndex(savedProfileIndex, juce::dontSendNotification);
 
 	profileComboBox.onChange = [this]
 		{
 			audioProcessor.setProfileIndex(profileComboBox.getSelectedItemIndex());
+			displayedProfileIndex = audioProcessor.getProfileIndex();
+			profileComboBox.resized();
 		};
 
 	addAndMakeVisible(profileComboBox);
@@ -98,7 +147,14 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	// --- LEARN BUTTON ---
 	learnButton.getProperties().set("isLearnButton", true);
 	learnButton.onClick = [this] { handleLearnClicked(); };
+	learnButton.onShowMenu = [this] { showLearnModeMenu(); };
 	addAndMakeVisible(learnButton);
+	finishLearnButton.getProperties().set("pill", true);
+	finishLearnButton.setTitle("Finish Full Learn");
+	finishLearnButton.setDescription("Finish Full Learn and apply the new profile when valid.");
+	finishLearnButton.onClick = [this] { handleFinishLearnClicked(); };
+	addChildComponent(finishLearnButton);
+	updateLearnControls();
 
 	profileCreatorButton.onClick = [this] { handleProfileCreatorClicked(); };
 	addAndMakeVisible(profileCreatorButton);
@@ -137,10 +193,9 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 		audioProcessor.setMasterMode(isMasterProfile);
 		trackModeButton.setToggleState(!isMasterProfile, juce::dontSendNotification);
 		masterModeButton.setToggleState(isMasterProfile, juce::dontSendNotification);
-		updateProfileList();
 		const int newProfileIndex = engine.getProfileCount(isMasterProfile) - 1;
-		profileComboBox.setSelectedItemIndex(newProfileIndex, juce::dontSendNotification);
 		audioProcessor.setProfileIndex(newProfileIndex);
+		updateProfileList();
 		return true;
 	};
 	addChildComponent(profileCreatorComponent);
@@ -184,12 +239,6 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	setupValueLabel(matchValueLabel, BalancerTheme::textPrimary);
 	setupValueLabel(stereoMatchValueLabel, BalancerTheme::textSecondary);
 
-	stereoDiagnosticLabel.setJustificationType(juce::Justification::centred);
-	stereoDiagnosticLabel.setColour(juce::Label::textColourId, BalancerTheme::textMuted);
-	stereoDiagnosticLabel.setFont(juce::FontOptions(5.8f, juce::Font::bold));
-	addAndMakeVisible(stereoDiagnosticLabel);
-	stereoDiagnosticLabel.setText("LEARN: WAITING  |  LOW: -- dB  |  HIGH: -- dB",
-		juce::dontSendNotification);
 	setupValueLabel(tiltValueLabel, BalancerTheme::textPrimary);
 	setupValueLabel(outputValueLabel, BalancerTheme::textPrimary);
 
@@ -227,185 +276,14 @@ BalancerAudioProcessorEditor::BalancerAudioProcessorEditor(BalancerAudioProcesso
 	tiltSlider.onValueChange();
 	outputSlider.onValueChange();
 
-	trackDiagnosticsButton.setClickingTogglesState(true);
-	trackDiagnosticsButton.setTooltip("Track Match diagnostics per band");
-	trackDiagnosticsButton.onClick = [this]
-		{
-			const bool show = trackDiagnosticsButton.getToggleState();
-			trackDiagnosticsView.setVisible(show);
-			audioProcessor.getEngine().setTonalMeasurementEnabled(show);
-			if (show)
-			{
-				trackDiagnosticsView.toFront(false);
-				updateTrackDiagnosticsView();
-			}
-		};
-	addAndMakeVisible(trackDiagnosticsButton);
-
-	trackDiagnosticsView.setViewedComponent(&trackDiagnosticsTable, false);
-	trackDiagnosticsView.setScrollBarsShown(true, false);
-	trackDiagnosticsView.setScrollBarThickness(8);
-	addChildComponent(trackDiagnosticsView);
-
-	setSize(420, 820);
+	setSize(420, 680);
 	startTimerHz(30);
 }
 
-void BalancerAudioProcessorEditor::updateTrackDiagnosticsView()
-{
-	// One complete snapshot from a single control update; on a failed read the
-	// previous snapshot is kept rather than mixing values from two updates.
-	auto data = trackDiagnosticsTable.getData();
-	MatchProcessor::TrackDiagnosticsSnapshot snapshot;
-	if (audioProcessor.getEngine().copyTrackDiagnosticsSnapshot(snapshot))
-	{
-		data.snapshot = snapshot;
-		data.valid = true;
-	}
-	else
-	{
-		++data.failedReads;
-	}
-	if (!audioProcessor.getEngine().copyTonalMeasurement(data.measurement))
-		data.measurement = {};
-	trackDiagnosticsTable.setData(data);
-}
-
-void TrackDiagnosticsTable::paint(juce::Graphics& g)
-{
-	g.fillAll(juce::Colours::black);
-	g.setColour(BalancerTheme::textMuted);
-	g.drawRect(getLocalBounds());
-
-	// Column right edges; every cell is drawn separately, so no printf-style
-	// formatting (which is wide-char on Windows) is involved.
-	static constexpr int columnRight[] = { 18, 50, 86, 102, 132, 160, 190, 218, 246, 276, 298, 320, 356, 384 };
-	static constexpr const char* headers[] = { "B", "FREQ", "STAT", "LE", "FULL", "AMT", "RESP", "ACT", "RES", "CAP", "BLK", "LIM", "DRIFT", "N" };
-	static constexpr const char* statusNames[] = { "INACT", "ACTIV", "HELD", "LOCK", "LOCKH", "BLOCK", "LIMIT", "FIT" };
-	constexpr int numColumns = 14;
-	constexpr int x0 = 4;
-
-	const auto drawCell = [&g](int column, int y, const juce::String& text)
-	{
-		const int left = column == 0 ? x0 : columnRight[column - 1] + 2;
-		g.drawText(text, left, y, columnRight[column] - left, rowHeight, juce::Justification::centredRight, false);
-	};
-	const auto drawLine = [&g, this](int y, const juce::String& text)
-	{
-		g.drawText(text, x0 + 2, y, getWidth() - 2 * x0, rowHeight, juce::Justification::centredLeft, false);
-	};
-	const auto db = [](float value) { return juce::String(value, 1); };
-	const auto band = [](int value) { return value >= 0 ? juce::String(value) : juce::String("-"); };
-
-	const auto& s = data.snapshot;
-	float worstDrift = 0.0f;
-	for (const auto& b : s.bands)
-		worstDrift = juce::jmax(worstDrift, b.maxDriftExcessDb);
-
-	g.setFont(juce::FontOptions(10.0f, juce::Font::plain));
-	g.setColour(data.valid ? BalancerTheme::textPrimary : BalancerTheme::meterYellow);
-	int y = 4;
-	drawLine(y, (data.valid ? juce::String() : juce::String("NO SNAPSHOT YET  "))
-		+ "UPD " + juce::String(static_cast<juce::int64>(s.update))
-		+ "  EPOCH " + juce::String(static_cast<juce::int64>(s.epoch))
-		+ "  MATCH " + juce::String(s.matchAmountPct, 1) + "%"
-		+ "  MAX DRIFT " + juce::String(worstDrift, 3) + " dB"
-		+ (data.failedReads > 0 ? "  RETRIES " + juce::String(data.failedReads) : juce::String()));
-	y += rowHeight;
-	g.setColour(BalancerTheme::textSecondary);
-	drawLine(y, "FULL=ref diff  AMT=amount target  RESP=model response  ACT=active target");
-	y += rowHeight;
-	drawLine(y, "RES=ACT-RESP  HELD=near target  LIMIT=gain bound  FIT=solver stopped");
-	y += rowHeight;
-	drawLine(y, "Legacy lock / block / drift columns are inactive in joint Track Match");
-	y += rowHeight;
-	const auto& measurement = data.measurement;
-	const bool hasCompleteWindow = measurement.sampleRate > 0.0
-		&& measurement.elapsedSeconds * measurement.sampleRate >= AudioAnalyzer::fftSize;
-	const juce::String measurementStatus = !measurement.active ? "OFF"
-		: measurement.unsupportedRate ? "RATE UNSUPPORTED"
-		: !hasCompleteWindow ? "WAITING"
-		: measurement.weak ? "WEAK"
-		: measurement.ready ? "READY" : "WAITING";
-	drawLine(y, "MEASURE " + measurementStatus
-		+ (measurement.interrupted ? "  INTERRUPTED" : "")
-		+ "  FR " + juce::String(static_cast<juce::int64>(measurement.frames))
-		+ "  " + juce::String(measurement.elapsedSeconds, 1) + "s"
-		+ "  " + juce::String(juce::roundToInt(measurement.sampleRate)) + "Hz");
-	y += rowHeight;
-	drawLine(y, "IN / OUT = normalized spectra; REF = selected profile");
-	y += rowHeight;
-	drawLine(y, "DELTA=OUT-REF  TRANS=OUT-IN (relative, not absolute)");
-	y += rowHeight;
-	drawLine(y, "32768 FFT / 50% overlap; IN and OUT share valid windows");
-	y += rowHeight;
-	drawLine(y, "Average since DIAG/profile reset; REF may be a track median");
-	y += rowHeight;
-
-	g.setFont(juce::FontOptions(10.0f, juce::Font::bold));
-	g.setColour(BalancerTheme::cyanBright);
-	for (int column = 0; column < numColumns; ++column)
-		drawCell(column, y, headers[column]);
-	y += rowHeight;
-
-	g.setFont(juce::FontOptions(10.0f, juce::Font::plain));
-	for (int index = 0; index < numBands; ++index, y += 2 * rowHeight)
-	{
-		const auto& b = s.bands[static_cast<size_t>(index)];
-		if ((index & 1) != 0)
-		{
-			g.setColour(juce::Colours::white.withAlpha(0.05f));
-			g.fillRect(1, y, getWidth() - 2, 2 * rowHeight);
-		}
-
-		const float hz = AudioAnalyzer::getBandCenterFrequency(index);
-		const int statusIndex = juce::jlimit(0, 7, b.status);
-		const juce::String values[] = {
-			juce::String(index),
-			hz >= 1000.0f ? juce::String(hz / 1000.0f, 1) + "k" : juce::String(juce::roundToInt(hz)),
-			statusNames[statusIndex],
-			juce::String(b.locked ? "L" : "") + (b.lockEngaged ? "E" : ""),
-			db(b.fullDifferenceDb),
-			db(b.amountTargetDb),
-			db(b.normalisedResponseDb),
-			db(b.activeTargetDb),
-			db(b.residualDb),
-			b.locked ? db(b.permanentCapDb) : juce::String("--"),
-			band(b.blockedByBand),
-			band(b.limitedByBand),
-			b.locked || b.driftEvents > 0 ? juce::String(b.maxDriftExcessDb, 3) : juce::String("-"),
-			juce::String(static_cast<int>(b.driftEvents))
-		};
-
-		const auto rowColour = statusIndex == 5 ? BalancerTheme::meterYellow
-			: b.locked ? BalancerTheme::cyanBright : BalancerTheme::textPrimary;
-		for (int column = 0; column < numColumns; ++column)
-		{
-			const bool driftColumn = column == 12 || column == 13;
-			g.setColour(driftColumn && b.driftEvents > 0 ? BalancerTheme::meterYellow
-				: column == 2 || column == 3 || column == 10 || column == 11 ? rowColour
-				: BalancerTheme::textPrimary);
-			drawCell(column, y, values[column]);
-		}
-		const auto measurementIndex = static_cast<size_t>(index);
-		const auto measured = [&db, &measurement](float value)
-		{
-			return measurement.ready && !measurement.weak ? db(value) : juce::String("--");
-		};
-		g.setColour(BalancerTheme::textSecondary);
-		drawLine(y + rowHeight,
-			"    IN " + measured(measurement.inputDb[measurementIndex])
-			+ "  OUT " + measured(measurement.outputDb[measurementIndex])
-			+ "  REF " + measured(measurement.referenceDb[measurementIndex])
-			+ "  DELTA " + measured(measurement.outputDb[measurementIndex] - measurement.referenceDb[measurementIndex])
-			+ "  TRANS " + measured(measurement.outputDb[measurementIndex] - measurement.inputDb[measurementIndex]));
-	}
-}
 BalancerAudioProcessorEditor::~BalancerAudioProcessorEditor()
 {
 	stopTimer();
-	if (trackDiagnosticsButton.getToggleState())
-		audioProcessor.getEngine().setTonalMeasurementEnabled(false);
+
 	setLookAndFeel(nullptr);
 }
 
@@ -419,30 +297,128 @@ void BalancerAudioProcessorEditor::updateProfileList()
 		profileComboBox.addItem(engine.getProfileName(isMasterMode, index), index + 1);
 
 	if (profileCount > 0)
-		profileComboBox.setSelectedId(1, juce::dontSendNotification);
+		profileComboBox.setSelectedItemIndex(audioProcessor.getProfileIndex(), juce::dontSendNotification);
+	displayedProfileIndex = audioProcessor.getProfileIndex();
+	profileComboBox.resized();
+}
+
+void BalancerAudioProcessorEditor::updateLearnControls()
+{
+	auto& engine = audioProcessor.getEngine();
+	const bool learning = engine.isLearning();
+	fullLearnSelected = learning ? engine.isFullLearn()
+		: static_cast<bool>(audioProcessor.getParameters().state.getProperty(
+			BalancerAudioProcessor::fullLearnModeProp, false));
+
+	const juce::String modeName = fullLearnSelected ? "Full Learn" : "Quick Learn";
+	learnButton.setEnabled(!isBypassed);
+	learnButton.setTitle(learning ? "Cancel " + modeName : "Start " + modeName);
+	learnButton.setTooltip(learning ? "Click to cancel and keep the previous profile. Cancellation may be too late once publication begins. Right-click or press Shift+F10 for modes; mode selection is locked during Learn."
+		: fullLearnSelected ? "Click to start Full Learn; play the mix, then click the checkmark to finish. Right-click or press Shift+F10 for modes."
+		: "Click to start Quick Learn (five seconds). Right-click or press Shift+F10 for modes. Full Learn is recommended for a representative profile.");
+	learnButton.setDescription(learnButton.getTooltip());
+	learnButton.getProperties().set("isLearning", learning);
+
+	const bool showFinish = learning && engine.isFullLearn();
+	finishLearnButton.setVisible(showFinish);
+	finishLearnButton.setEnabled(!isBypassed && showFinish && !engine.isFinishingLearn());
+	finishLearnButton.setTooltip(engine.isFinishingLearn()
+		? "Finishing Full Learn. Playback may be needed to apply the profile."
+		: "Finish Full Learn and save the valid profile.");
 }
 
 void BalancerAudioProcessorEditor::handleLearnClicked()
 {
+	if (isBypassed)
+		return;
+
 	auto& engine = audioProcessor.getEngine();
 
 	if (engine.isLearning())
 	{
-		engine.stopLearn();
-		learnState = LearnState::Idle;
-		learnProgress = 0.0f;
-		learnFailureTicks = 0;
+		if (engine.stopLearn())
+		{
+			learnState = engine.hasLearnedProfile() ? LearnState::Learned : LearnState::Idle;
+			learnProgress = 0.0f;
+			learnFailureTicks = 0;
+			learnCancelTooLateTicks = 0;
+		}
+		else
+			learnCancelTooLateTicks = 90;
+	}
+	else if (learnState == LearnState::Listening)
+	{
+		learnCancelTooLateTicks = 90;
 	}
 	else
 	{
+		learnCancelTooLateTicks = 0;
 		engine.clearLearnResult();
-		engine.startLearn();
+		if (fullLearnSelected)
+			engine.startFullLearn(!isMasterMode);
+		else
+			engine.startLearn(!isMasterMode);
 		learnState = LearnState::Listening;
 		learnProgress = 0.0f;
 		learnFailureTicks = 0;
 	}
 
-	learnButton.getProperties().set("isLearning", engine.isLearning());
+	updateLearnControls();
+	repaint();
+}
+
+bool BalancerAudioProcessorEditor::canChangeLearnMode() const
+{
+	return !isBypassed && !audioProcessor.getEngine().isLearning() && learnState != LearnState::Listening;
+}
+
+juce::PopupMenu BalancerAudioProcessorEditor::createLearnModeMenu() const
+{
+	juce::PopupMenu menu;
+	const bool enabled = canChangeLearnMode();
+	const bool full = audioProcessor.getEngine().isLearning()
+		? audioProcessor.getEngine().isFullLearn()
+		: static_cast<bool>(audioProcessor.getParameters().state.getProperty(
+			BalancerAudioProcessor::fullLearnModeProp, false));
+	menu.addItem(1, "Full Learn (recommended)", enabled, full);
+	menu.addItem(2, "Quick Learn (5 seconds)", enabled, !full);
+	return menu;
+}
+
+void BalancerAudioProcessorEditor::showLearnModeMenu()
+{
+	if (isBypassed || learnButton.menuOpen)
+		return;
+	auto menu = createLearnModeMenu();
+	learnButton.menuOpen = true;
+	juce::Component::SafePointer<BalancerAudioProcessorEditor> safeThis(this);
+	menu.showMenuAsync(juce::PopupMenu::Options().withTargetComponent(&learnButton),
+		[safeThis](int result)
+		{
+			if (safeThis != nullptr)
+			{
+				safeThis->learnButton.menuOpen = false;
+				safeThis->applyLearnModeSelection(result);
+			}
+		});
+}
+
+void BalancerAudioProcessorEditor::applyLearnModeSelection(int result)
+{
+	if (!canChangeLearnMode() || (result != 1 && result != 2))
+		return;
+	audioProcessor.getParameters().state.setProperty(
+		BalancerAudioProcessor::fullLearnModeProp, result == 1, nullptr);
+	updateLearnControls();
+	repaint();
+}
+
+void BalancerAudioProcessorEditor::handleFinishLearnClicked()
+{
+	auto& engine = audioProcessor.getEngine();
+	if (!isBypassed && engine.isLearning() && engine.isFullLearn() && !engine.isFinishingLearn())
+		engine.finishLearn();
+	updateLearnControls();
 	repaint();
 }
 
@@ -459,24 +435,11 @@ void BalancerAudioProcessorEditor::handleABClicked()
 	audioProcessor.switchABState();
 	isStateA = audioProcessor.isStateAActive();
 
-	auto& apvts = audioProcessor.getParameters();
-
-	// APVTS återställer ValueTree-state, och processorn synkar mode/profile-atomics.
-	isMasterMode = static_cast<bool>(
-		apvts.state.getProperty(BalancerAudioProcessor::masterModeProp, false));
-	const int restoredProfileIndex = juce::jmax(0, static_cast<int>(
-		apvts.state.getProperty(BalancerAudioProcessor::profileIndexProp, 0)));
-
-	audioProcessor.setMasterMode(isMasterMode);
-	audioProcessor.setProfileIndex(restoredProfileIndex);
+	isMasterMode = audioProcessor.getMasterMode();
 
 	trackModeButton.setToggleState(!isMasterMode, juce::dontSendNotification);
 	masterModeButton.setToggleState(isMasterMode, juce::dontSendNotification);
 	updateProfileList();
-	const int lastProfileIndex = juce::jmax(0, profileComboBox.getNumItems() - 1);
-	profileComboBox.setSelectedItemIndex(
-		juce::jlimit(0, lastProfileIndex, restoredProfileIndex),
-		juce::dontSendNotification);
 
 	abButton.getProperties().set("isStateA", isStateA);
 	abButton.repaint();
@@ -499,7 +462,7 @@ void BalancerAudioProcessorEditor::handleBypassClicked()
 	tiltSlider.setEnabled(active);
 	outputSlider.setEnabled(active);
 	autoGainButton.setEnabled(active);
-	learnButton.setEnabled(active);
+	updateLearnControls();
 	profileComboBox.setEnabled(active);
 	prevProfileButton.setEnabled(active);
 	nextProfileButton.setEnabled(active);
@@ -515,23 +478,39 @@ void BalancerAudioProcessorEditor::timerCallback()
 	if (isBypassed != powerButton.getToggleState())
 		handleBypassClicked();
 
+	const bool processorMasterMode = audioProcessor.getMasterMode();
+	const int processorProfileIndex = audioProcessor.getProfileIndex();
+	if (isMasterMode != processorMasterMode || displayedProfileIndex != processorProfileIndex)
+	{
+		isMasterMode = processorMasterMode;
+		trackModeButton.setToggleState(!isMasterMode, juce::dontSendNotification);
+		masterModeButton.setToggleState(isMasterMode, juce::dontSendNotification);
+		updateProfileList();
+	}
+
 	auto& engine = audioProcessor.getEngine();
 
 	// Synka Learn-status. Misslyckad analys visas tydligt även om en äldre
 	// giltig profil finns kvar och fortsätter användas av DSP-motorn.
 	const auto learnResult = engine.getLearnResult();
+	if (learnCancelTooLateTicks > 0 && --learnCancelTooLateTicks == 0)
+		repaint(learnButton.getBounds());
+	updateLearnControls();
 	if (engine.isLearning())
 	{
 		learnState = LearnState::Listening;
 		learnProgress = engine.getLearnProgress();
+		learnActiveSeconds = engine.getActiveLearnSeconds();
 		learnButton.getProperties().set("isLearning", true);
 		repaint(learnButton.getBounds());
 	}
 	else if (learnResult == AudioAnalyzer::LearnResult::FailedNoSignal
-		|| learnResult == AudioAnalyzer::LearnResult::FailedOverrun)
+		|| learnResult == AudioAnalyzer::LearnResult::FailedOverrun
+		|| learnResult == AudioAnalyzer::LearnResult::FailedInvalidData)
 	{
 		const auto failureState = learnResult == AudioAnalyzer::LearnResult::FailedOverrun
-			? LearnState::FailedOverrun : LearnState::Failed;
+			? LearnState::FailedOverrun : learnResult == AudioAnalyzer::LearnResult::FailedInvalidData
+				? LearnState::FailedInvalidData : LearnState::Failed;
 		if (learnState != failureState)
 		{
 			learnState = failureState;
@@ -564,62 +543,6 @@ void BalancerAudioProcessorEditor::timerCallback()
 		learnProgress = 0.0f;
 		learnButton.getProperties().set("isLearning", false);
 		repaint(learnButton.getBounds());
-	}
-
-	// Visa de korrigeringar som Learn faktiskt beräknar för Stereo Match.
-	const float effectiveMatchAmount = engine.getMatchAmountPct();
-	const float matchEqLrResponseDifferenceDb = engine.getMatchEqLrResponseDifferenceDb();
-	const bool hasStereoLearn = engine.hasLearnedStereoProfile();
-	const float lowCorrection = engine.getStereoLowCorrectionDb();
-	const float highCorrection = engine.getStereoHighCorrectionDb();
-	const auto signedDb = [](float value)
-	{
-		const auto prefix = value > 0.05f ? "+" : "";
-		return prefix + juce::String(value, 1) + " dB";
-	};
-	const auto compactDb = [](float value)
-	{
-		const auto prefix = value > 0.05f ? "+" : "";
-		return prefix + juce::String(value, 1);
-	};
-	std::array<float, MatchProcessor::numDiagnosticBands> midInputDb{};
-	std::array<float, MatchProcessor::numDiagnosticBands> midOutputDb{};
-	std::array<float, MatchProcessor::numDiagnosticBands> sideInputDb{};
-	std::array<float, MatchProcessor::numDiagnosticBands> sideOutputDb{};
-	engine.copyMidSideSignalDiagnostics(midInputDb, midOutputDb, sideInputDb, sideOutputDb);
-
-	// Real input/output deltas. Positive WIDTH means Side increased relative to Mid.
-	const std::array<juce::String, MatchProcessor::numDiagnosticBands> bandNames{
-		"LOW", "MID", "HIGH"
-	};
-	juce::String signalDiagnosticLines = "M/S DELTA:";
-	for (int band = 0; band < MatchProcessor::numDiagnosticBands; ++band)
-	{
-		const auto index = static_cast<size_t>(band);
-		const float midDelta = midOutputDb[index] - midInputDb[index];
-		const float sideDelta = sideOutputDb[index] - sideInputDb[index];
-		const bool hasSideSignal = sideInputDb[index] > -110.0f;
-		const juce::String sideText = hasSideSignal ? compactDb(sideDelta) : juce::String("--");
-		const juce::String widthText = hasSideSignal ? compactDb(sideDelta - midDelta) : juce::String("--");
-		signalDiagnosticLines += (band == 0 ? " " : " | ") + bandNames[index]
-			+ " MID " + compactDb(midDelta) + " SIDE " + sideText + " WIDTH " + widthText;
-	}
-
-	stereoDiagnosticLabel.setText(
-		juce::String(hasStereoLearn ? "LEARN: READY" : "LEARN: WAITING")
-		+ " | 80 Hz " + signedDb(lowCorrection)
-		+ " | 8 kHz " + signedDb(highCorrection)
-		+ "\nMATCH INPUT " + juce::String(effectiveMatchAmount, 1) + "%"
-		+ " | L/R EQ DIFF " + juce::String(matchEqLrResponseDifferenceDb, 4) + " dB"
-		+ "\nMEASURED SHAPE: open TRACK DIAG"
-		+ "\n" + signalDiagnosticLines,
-		juce::dontSendNotification);
-
-	// 10 Hz keeps the table live but readable; repaint happens only on change.
-	if (trackDiagnosticsView.isVisible() && ++trackDiagnosticsTicks >= 3)
-	{
-		trackDiagnosticsTicks = 0;
-		updateTrackDiagnosticsView();
 	}
 
 	// Läs riktiga realtidsnivåer (IN och OUT) samt Auto Gain-kompensation från BalancerEngine
@@ -680,32 +603,47 @@ void BalancerAudioProcessorEditor::paint(juce::Graphics& g)
 	{
 		auto logoZone = headerArea.withTrimmedLeft(18).withWidth(155);
 
+		const juce::Font brandFont(juce::FontOptions(8.5f, juce::Font::bold));
+		const juce::Font baseLogoFont(juce::FontOptions(15.5f, juce::Font::bold));
+		const float brandWidth = juce::GlyphArrangement::getStringWidth(brandFont, "ALTERED SOUND");
+		const float logoWidth = juce::GlyphArrangement::getStringWidth(baseLogoFont, "BALANCER");
+		const auto logoFont = logoWidth > 0.0f
+			? baseLogoFont.withHeight(baseLogoFont.getHeight() * brandWidth / logoWidth) : baseLogoFont;
+		const int brandHeight = juce::roundToInt(std::ceil(brandFont.getHeight()));
+		const int logoHeight = juce::roundToInt(std::ceil(logoFont.getHeight()));
+		const int logoGap = 2;
+		const int brandY = headerArea.getCentreY() - (brandHeight + logoGap + logoHeight) / 2 + 2;
+		const int logoY = brandY + brandHeight + logoGap - 4;
+
 		g.setColour(BalancerTheme::textSecondary);
-		g.setFont(juce::FontOptions(8.5f, juce::Font::bold));
-		g.drawText("ALTERED SOUND", logoZone.getX(), logoZone.getY() + 13, 145, 12, juce::Justification::left);
+		g.setFont(brandFont);
+		g.drawText("ALTERED SOUND", logoZone.getX(), brandY, 145, brandHeight, juce::Justification::left);
 
 		if (!isBypassed)
 		{
 			juce::ColourGradient titleGrad(
-				BalancerTheme::magentaActive, (float)logoZone.getX(), (float)logoZone.getY() + 24.0f,
-				BalancerTheme::cyanBright, (float)logoZone.getX(), (float)logoZone.getY() + 42.0f, false);
+				BalancerTheme::magentaActive, (float)logoZone.getX(), (float)logoY,
+				BalancerTheme::cyanBright, (float)logoZone.getX(), (float)(logoY + logoHeight), false);
 			g.setGradientFill(titleGrad);
 		}
 		else
 		{
 			g.setColour(BalancerTheme::textMuted);
 		}
-		g.setFont(juce::FontOptions(15.5f, juce::Font::bold));
-		g.drawText("BALANCER", logoZone.getX(), logoZone.getY() + 24, 145, 19, juce::Justification::left);
+		g.setFont(logoFont);
+		g.drawText("BALANCER", logoZone.getX(), logoY, 145, logoHeight, juce::Justification::left);
 	}
 
-	// Nedsänkt spår runt TRACK / MASTER-pill
+	// Separata nedsänkta ramar runt TRACK och MASTER.
 	{
-		auto pillTrack = trackModeButton.getBounds().getUnion(masterModeButton.getBounds()).expanded(3).toFloat();
-		g.setColour(BalancerTheme::panelRecessed);
-		g.fillRoundedRectangle(pillTrack, pillTrack.getHeight() * 0.5f);
-		g.setColour(BalancerTheme::dividerLight);
-		g.drawRoundedRectangle(pillTrack, pillTrack.getHeight() * 0.5f, 1.0f);
+		for (const auto buttonBounds : { trackModeButton.getBounds(), masterModeButton.getBounds() })
+		{
+			const auto frame = buttonBounds.expanded(2).toFloat();
+			g.setColour(BalancerTheme::panelRecessed);
+			g.fillRoundedRectangle(frame, frame.getHeight() * 0.5f);
+			g.setColour(BalancerTheme::dividerLight);
+			g.drawRoundedRectangle(frame, frame.getHeight() * 0.5f, 1.0f);
+		}
 	}
 
 	// --- SEKTION 1: REFERENCE PROFILE PANEL ---
@@ -801,10 +739,6 @@ void BalancerAudioProcessorEditor::paint(juce::Graphics& g)
 		g.setColour(BalancerTheme::textPrimary);
 		g.setFont(juce::FontOptions(11.5f, juce::Font::bold));
 		g.drawText("STEREO MATCH", 0, sb.getY() - 18, getWidth(), 16, juce::Justification::centred);
-
-		g.setColour(BalancerTheme::textMuted);
-		g.setFont(juce::FontOptions(9.0f, juce::Font::bold));
-		g.drawText("MATCH / STEREO DIAGNOSTICS", 0, stereoMatchValueLabel.getBottom() - 1, getWidth(), 13, juce::Justification::centred);
 	}
 
 	// --- SEKTION 3: TILT & OUTPUT ETIKETTER ---
@@ -893,8 +827,57 @@ void BalancerAudioProcessorEditor::paint(juce::Graphics& g)
 	g.drawText("ALTERED SOUND  //  BALANCER  //  v1.0.0", footerArea, juce::Justification::centred);
 }
 
+std::pair<juce::String, juce::String> BalancerAudioProcessorEditor::getLearnStatusText() const
+{
+	if (learnCancelTooLateTicks > 0)
+		return { "TOO LATE TO CANCEL", "CHECK PROFILE STATUS" };
+	if (learnState == LearnState::Listening)
+	{
+		const auto& engine = audioProcessor.getEngine();
+		if (engine.isFullLearn())
+			return { "CANCEL FULL", engine.isLearnReadyToApply() ? "PLAY TO APPLY"
+				: engine.isFinishingLearn() ? "FINALIZING..."
+				: !audioProcessor.hasLearnTransportInfo() ? "NO HOST TRANSPORT"
+				: "~" + juce::String(learnActiveSeconds, 1) + "s ACTIVE AUDIO" };
+
+		const int secsLeft = juce::jmax(1, 5 - (int)(learnProgress * 5.0f));
+		return { "CANCEL QUICK", "QUICK: " + juce::String(secsLeft) + "s" };
+	}
+	if (learnState == LearnState::Failed)
+		return { "NO USABLE SIGNAL", "CHECK INPUT LEVEL" };
+	if (learnState == LearnState::FailedOverrun)
+		return { "LEARN OVERRUN", "SYSTEM BUSY / TRY AGAIN" };
+	if (learnState == LearnState::FailedInvalidData)
+		return { "INVALID AUDIO", "CHECK INPUT / TRY AGAIN" };
+	return { fullLearnSelected ? "FULL LEARN" : "QUICK LEARN",
+		learnState == LearnState::Learned ? "PROFILE READY"
+		: fullLearnSelected ? "RECOMMENDED" : "5 SECONDS" };
+}
+
+juce::Rectangle<int> BalancerAudioProcessorEditor::getLearnTextBounds(
+	const juce::String& text, const juce::Font& font) const
+{
+	auto bounds = learnButton.getBounds();
+	if (!finishLearnButton.isVisible())
+		return bounds;
+	const int firstIconX = finishLearnButton.getX();
+	const int right = firstIconX - 3;
+	const int halfWidth = juce::jmax(0, juce::jmin(bounds.getCentreX() - bounds.getX() - 3,
+		right - bounds.getCentreX()));
+	const auto centred = bounds.withSizeKeepingCentre(halfWidth * 2, bounds.getHeight());
+	if (juce::GlyphArrangement::getStringWidth(font, text) * 0.85f <= static_cast<float>(centred.getWidth()))
+		return centred;
+
+	bounds.setWidth(juce::jmax(0, right - bounds.getX()));
+	bounds.removeFromLeft(3);
+	return bounds;
+}
+
 void BalancerAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
 {
+	if (profileCreatorComponent.isVisible())
+		return;
+
 	// 1. Power-ikon ovanpå powerButton
 	{
 		auto pb = powerButton.getBounds().toFloat().reduced(7.5f);
@@ -920,47 +903,28 @@ void BalancerAudioProcessorEditor::paintOverChildren(juce::Graphics& g)
 		g.drawText("B", rightHalf, juce::Justification::centred);
 	}
 
-	// 2. LEARN-knappens centrerade text + progress-bar under 5s-analys
+	// 2. Learn status
 	{
-		auto lb = learnButton.getBounds();
-		g.setColour(BalancerTheme::textPrimary);
-		g.setFont(juce::FontOptions(13.0f, juce::Font::bold));
+		const auto [mainTxt, subTxt] = getLearnStatusText();
+		const juce::Font mainFont(juce::FontOptions(11.0f, juce::Font::bold));
+		const juce::Font subFont(juce::FontOptions(9.5f, juce::Font::plain));
+		const auto mainBounds = getLearnTextBounds(mainTxt, mainFont);
+		const auto subBounds = getLearnTextBounds(subTxt, subFont);
 
-		juce::String mainTxt = "LEARN";
-		juce::String subTxt = "CLICK TO ANALYZE (5s)";
-
-		if (learnState == LearnState::Listening)
-		{
-			int secsLeft = juce::jmax(1, 5 - (int)(learnProgress * 5.0f));
-			mainTxt = "LISTENING...";
-			subTxt = "ANALYZING SPECTRUM (" + juce::String(secsLeft) + "s)";
-		}
-		else if (learnState == LearnState::Learned)
-		{
-			mainTxt = "PROFILE MATCHED";
-			subTxt = "CLICK TO RE-ANALYZE";
-		}
-		else if (learnState == LearnState::Failed)
-		{
-			mainTxt = "NO USABLE SIGNAL";
-			subTxt = "PLAY AUDIO / CHECK INPUT LEVEL";
-		}
-		else if (learnState == LearnState::FailedOverrun)
-		{
-			mainTxt = "LEARN OVERRUN";
-			subTxt = "SYSTEM BUSY / TRY AGAIN";
-		}
-
-		const bool learnFailed = learnState == LearnState::Failed || learnState == LearnState::FailedOverrun;
+		const bool learnFailed = learnState == LearnState::Failed || learnState == LearnState::FailedOverrun
+			|| learnState == LearnState::FailedInvalidData;
 		g.setColour(learnFailed ? BalancerTheme::meterYellow : BalancerTheme::textPrimary);
-		g.drawText(mainTxt, lb.getX(), lb.getY() + 5, lb.getWidth(), 18, juce::Justification::centred);
+		g.setFont(mainFont);
+		g.drawFittedText(mainTxt, mainBounds.getX(), mainBounds.getY() + 3, mainBounds.getWidth(), 17, juce::Justification::centred, 1);
 		g.setColour(learnState == LearnState::Learned ? BalancerTheme::cyanBright
 			: (learnFailed ? BalancerTheme::meterYellow : BalancerTheme::textSecondary));
-		g.setFont(juce::FontOptions(9.5f, juce::Font::plain));
-		g.drawText(subTxt, lb.getX(), lb.getY() + 22, lb.getWidth(), 14, juce::Justification::centred);
+		g.setFont(subFont);
+		g.drawFittedText(subTxt, subBounds.getX(), subBounds.getY() + 19, subBounds.getWidth(), 14, juce::Justification::centred, 1);
 
-		if (learnState == LearnState::Listening)
+		if (learnState == LearnState::Listening && !audioProcessor.getEngine().isFullLearn())
 		{
+			auto lb = learnButton.getBounds();
+			lb.removeFromLeft(3);
 			auto barArea = lb.toFloat().reduced(8.0f, 0.0f).removeFromBottom(4.5f).translated(0.0f, -2.5f);
 			g.setColour(BalancerTheme::panelRecessed.withAlpha(0.8f));
 			g.fillRoundedRectangle(barArea, 2.0f);
@@ -982,17 +946,18 @@ void BalancerAudioProcessorEditor::resized()
 
 	headerArea = area.removeFromTop(54);
 	profileArea = area.removeFromTop(144);
-	mainArea = area.removeFromTop(463);
+	mainArea = area.removeFromTop(320);
 	bottomArea = area.removeFromTop(132);
 	footerArea = area;
 
 	// Header-komponenter
-	int modeW = 64;
-	int modeH = 24;
-	int modeX = (getWidth() - modeW * 2) / 2 + 12;
-	int modeY = headerArea.getCentreY() - modeH / 2;
+	const int modeW = 64;
+	const int modeH = 24;
+	const int modeGap = 10;
+	const int modeX = (getWidth() - (modeW * 2 + modeGap)) / 2 + 12;
+	const int modeY = headerArea.getCentreY() - modeH / 2;
 	trackModeButton.setBounds(modeX, modeY, modeW, modeH);
-	masterModeButton.setBounds(modeX + modeW, modeY, modeW, modeH);
+	masterModeButton.setBounds(modeX + modeW + modeGap, modeY, modeW, modeH);
 
 	abButton.setBounds(getWidth() - 62, modeY, 46, modeH);
 	powerButton.setBounds(abButton.getX() - 34, modeY, 26, modeH);
@@ -1006,10 +971,15 @@ void BalancerAudioProcessorEditor::resized()
 		nextProfileButton.getX() - prevProfileButton.getRight() - 12, 28);
 
 	// Learn-knapp
-	const int creatorButtonY = profileArea.withSizeKeepingCentre(236, 40).translated(0, 38).getY();
-	const int buttonGroupX = (getWidth() - 300) / 2;
-	learnButton.setBounds(buttonGroupX, creatorButtonY, 146, 40);
-	profileCreatorButton.setBounds(buttonGroupX + 156, creatorButtonY, 144, 40);
+	const int creatorButtonY = profileArea.withSizeKeepingCentre(210, 36).translated(0, 38).getY();
+	const int buttonGap = 8;
+	const int buttonGroupX = profileBoxRect.getX() + 2;
+	const int buttonGroupWidth = profileBoxRect.getWidth() - 4;
+	const int learnWidth = (buttonGroupWidth - buttonGap) / 2;
+	learnButton.setBounds(buttonGroupX, creatorButtonY, learnWidth, 36);
+	finishLearnButton.setBounds(learnButton.getRight() - 31, creatorButtonY + 7, 24, 22);
+	profileCreatorButton.setBounds(learnButton.getRight() + buttonGap, creatorButtonY,
+		buttonGroupWidth - learnWidth - buttonGap, 36);
 	profileCreatorComponent.setBounds(getLocalBounds());
 
 	// Huvudratt: MATCH
@@ -1021,13 +991,6 @@ void BalancerAudioProcessorEditor::resized()
 	int stereoSize = 66;
 	stereoMatchSlider.setBounds((getWidth() - stereoSize) / 2, matchSlider.getBottom() + 58, stereoSize, stereoSize);
 	stereoMatchValueLabel.setBounds((getWidth() - 60) / 2, stereoMatchSlider.getBottom() - 4, 60, 15);
-	stereoDiagnosticLabel.setBounds(8, stereoMatchSlider.getBottom() + 5, getWidth() - 16, 164);
-	trackDiagnosticsView.setBounds(mainArea.reduced(4, 2));
-	trackDiagnosticsTable.setSize(trackDiagnosticsView.getWidth() - trackDiagnosticsView.getScrollBarThickness(),
-		TrackDiagnosticsTable::getContentHeight());
-	// Top-right corner of the reference profile panel: reachable without scrolling the plugin window.
-	trackDiagnosticsButton.setBounds(profileBoxRect.getRight() - 48, profileBoxRect.getY() + 5, 40, 17);
-
 	// Nedre kontroller: TILT, AUTO GAIN, OUTPUT
 	int sideKnobSize = 72;
 	int sideKnobY = bottomArea.getY() + 28;

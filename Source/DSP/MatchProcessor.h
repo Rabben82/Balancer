@@ -9,7 +9,9 @@
 #include <cstdint>
 #include "AudioAnalyzer.h"
 #include "ProfileManager.h"
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
 #include "TonalMeasurement.h"
+#endif
 
 class MatchProcessor : private juce::Thread
 {
@@ -142,6 +144,9 @@ private:
 public:
     static constexpr int numBands = AudioAnalyzer::numBands;
     friend struct MatchProcessorTestAccess;
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
+    friend struct ProfileSelectionTestAccess;
+#endif
 
     enum class TrackBandStatus : int
     {
@@ -176,16 +181,21 @@ public:
     void stopControlThreadForRelease() noexcept
     {
         stopControlThread();
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         tonalMeasurement->release();
+#endif
     }
 
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
     void setTonalMeasurementEnabled(bool enabled) { tonalMeasurement->setEnabled(enabled); }
     bool copyTonalMeasurement(TonalMeasurement::Snapshot& snapshot) const
     {
         return tonalMeasurement->copySnapshot(snapshot);
     }
     void markTonalMeasurementDiscontinuity() noexcept { tonalMeasurement->markDiscontinuity(); }
+#endif
 
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
     float getMatchAmountPct() const noexcept { return diagnosticMatchAmountPct.load(std::memory_order_relaxed); }
     float getMatchEqLrResponseDifferenceDb() const noexcept { return diagnosticMatchEqLrResponseDifferenceDb.load(std::memory_order_relaxed); }
     float getStereoLowCorrectionDb() const noexcept { return diagnosticLowCorrectionDb.load(std::memory_order_relaxed); }
@@ -301,12 +311,15 @@ public:
             sideOutputDb[index] = diagnosticSideOutputDb[index].load(std::memory_order_relaxed);
         }
     }
+#endif
 
     void prepare(double newSampleRate, int /*maxBlockSize*/, int /*numChannels*/)
     {
         stopControlThread();
         sampleRate = newSampleRate > 0.0 ? newSampleRate : 44100.0;
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         tonalMeasurement->prepare(sampleRate);
+#endif
 
         for (int b = 0; b < numBands; ++b)
         {
@@ -322,8 +335,10 @@ public:
             responseProbe[idx] = { std::cos(probeOmega), std::sin(probeOmega),
                                    std::cos(2.0f * probeOmega), std::sin(2.0f * probeOmega) };
             targetStereoGainDb[idx] = smoothedStereoGainDb[idx] = 0.0f;
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
             diagnosticRequestedStereoGainDb[idx].store(0.0f, std::memory_order_relaxed);
             diagnosticAppliedStereoResponseDb[idx].store(0.0f, std::memory_order_relaxed);
+#endif
         }
 
         const auto makeOmega = [this](double frequency, float& cosine, float& sine)
@@ -346,6 +361,7 @@ public:
         }
         stereoSmoothingAlpha = static_cast<float>(1.0 - std::exp(-64.0 / (sampleRate * 0.020)));
         stereoBroadbandGain.reset(sampleRate, 0.020);
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         for (size_t i = 0; i < stereoSummaryProbes.size(); ++i)
         {
             const double frequency = juce::jmin(i == 0 ? 80.0 : 8000.0, sampleRate * 0.49);
@@ -353,6 +369,7 @@ public:
             stereoSummaryProbes[i] = { static_cast<float>(std::cos(omega)), static_cast<float>(std::sin(omega)),
                 static_cast<float>(std::cos(2.0 * omega)), static_cast<float>(std::sin(2.0 * omega)) };
         }
+#endif
         for (int band = 0; band < numBands; ++band)
         {
             const auto b = static_cast<size_t>(band);
@@ -368,6 +385,7 @@ public:
             }
         }
 
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         // Analysis-only band-pass filters around 110 Hz and 8 kHz.
         float lowMonitorCos = 0.0f, lowMonitorSin = 0.0f;
         float highMonitorCos = 0.0f, highMonitorSin = 0.0f;
@@ -392,12 +410,15 @@ public:
             sideBandInputMonitors[static_cast<size_t>(band)].setBandPass(monitorCos, monitorSin, 0.65f);
             sideBandOutputMonitors[static_cast<size_t>(band)].setBandPass(monitorCos, monitorSin, 0.65f);
         }
+#endif
         makeOmega(650.0, tiltLowCosOmega, tiltLowSinOmega);
         makeOmega(1500.0, tiltHighCosOmega, tiltHighSinOmega);
 
         smoothedTiltDb.reset(sampleRate, 0.025);
         smoothedTiltDb.setCurrentAndTargetValue(0.0f);
         coeffSmoothingAlpha = 0.18f;
+        profileTransitionAlpha = static_cast<float>(
+            1.0 - std::exp(-64.0 / (sampleRate * 0.020)));
         reset();
         updateAllFilters(true);
         startControlThread();
@@ -405,7 +426,9 @@ public:
 
     void reset()
     {
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         tonalMeasurement->markDiscontinuity();
+#endif
         for (auto& filter : leftMatchFilters) filter.reset();
         for (auto& filter : rightMatchFilters) filter.reset();
 
@@ -414,12 +437,15 @@ public:
         for (auto& filter : stereoPeakFilters) filter.reset();
         stereoTargetGains.fill(0.0f);
         stereoSmoothedGains.fill(0.0f);
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         stereoAudioSummary.fill(0.0f);
+#endif
         stereoBroadbandGain.setCurrentAndTargetValue(1.0f);
         stereoAudioBroadbandDb = 0.0f;
         stereoAudioInitialised = false;
         stereoSolverRevision = ~uint64_t{};
         stereoPublishedSettled.store(false, std::memory_order_relaxed);
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         lowBandInputMonitor.reset();
         lowBandOutputMonitor.reset();
         highBandInputMonitor.reset();
@@ -432,6 +458,7 @@ public:
             sideBandInputMonitors[index].reset();
             sideBandOutputMonitors[index].reset();
         }
+#endif
         tiltLowMid.reset();
         tiltHighMid.reset();
         tiltLowSide.reset();
@@ -439,9 +466,12 @@ public:
 
         coefficientsInvalidated = true;
         smoothedStereoGainDb.fill(0.0f);
+        trackProfileTransitionActive = false;
+        trackProfileTargetPending = false;
         trackAudioContextInitialised = false;
         trackAudioTargetEpoch = 0u;
         resetTrackAdaptation();
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         for (auto& value : diagnosticSourceStereoDb)
             value.store(0.0f, std::memory_order_relaxed);
         for (auto& value : diagnosticReferenceStereoDb)
@@ -452,10 +482,12 @@ public:
             value.store(0.0f, std::memory_order_relaxed);
         for (auto& value : diagnosticAppliedStereoResponseDb)
             value.store(0.0f, std::memory_order_relaxed);
+#endif
         smoothedSideLowGainDb = smoothedSideHighGainDb = 0.0f;
         targetSideLowGainDb = targetSideHighGainDb = 0.0f;
         samplesUntilUpdate = 0;
         currentTiltDb = 0.0f;
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         diagnosticMeasuredLowDeltaDb.store(0.0f, std::memory_order_relaxed);
         diagnosticMeasuredHighDeltaDb.store(0.0f, std::memory_order_relaxed);
         diagnosticHasSideSignal.store(false, std::memory_order_relaxed);
@@ -481,6 +513,7 @@ public:
             trackDiagnosticsClearRequested.store(true, std::memory_order_release);
         else
             clearTrackDiagnostics();
+#endif
     }
 
     void process(juce::AudioBuffer<float>& buffer,
@@ -498,18 +531,22 @@ public:
         if (numChannels == 0 || numSamples == 0)
             return;
 
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         diagnosticMatchAmountPct.store(matchAmountPct, std::memory_order_relaxed);
+#endif
         const float matchScale = juce::jlimit(0.0f, 1.0f, matchAmountPct * 0.01f);
         // Track and Master use the same established square-root response:
         // 25% -> 50%, 50% -> 70.7%, 75% -> 86.6%, 100% -> 100%.
 
         publishTrackContext(learnedProfile, targetProfile, matchAmountPct,
                             isMasterMode, profileIndex, learnInProgress);
-        publishStereoContext(learnedProfile, targetProfile, stereoMatchPct, learnInProgress);
+        publishStereoContext(learnedProfile, targetProfile, stereoMatchPct, learnInProgress, isMasterMode);
         loadStereoTargets();
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         const int measurementProfile = juce::jmax(0, profileIndex);
         tonalMeasurement->beginBlock(targetProfile.targetStereoDb, true,
                                      isMasterMode ? -1 - measurementProfile : measurementProfile);
+#endif
 
         if (!isMasterMode)
             loadTrackTargetSnapshot();
@@ -525,9 +562,11 @@ public:
                 ? targetProfile.targetStereoDb[idx] : 0.0f;
             const float tonalDifference = referenceStereoDb - sourceStereoDb;
 
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
             diagnosticSourceStereoDb[idx].store(sourceStereoDb, std::memory_order_relaxed);
             diagnosticReferenceStereoDb[idx].store(referenceStereoDb, std::memory_order_relaxed);
             diagnosticDifferenceStereoDb[idx].store(tonalDifference, std::memory_order_relaxed);
+#endif
 
             if (learnedProfile.isValid)
             {
@@ -550,21 +589,28 @@ public:
             }
 
             targetStereoGainDb[idx] = isMasterMode ? targetStereo : targetStereoGainDb[idx];
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
             if (isMasterMode)
                 diagnosticRequestedStereoGainDb[idx].store(targetStereo, std::memory_order_relaxed);
+#endif
         }
 
 
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         // Atomic diagnostic snapshot for safe UI reads from the audio thread.
         diagnosticLowCorrectionDb.store(stereoAudioSummary[0], std::memory_order_relaxed);
         diagnosticHighCorrectionDb.store(stereoAudioSummary[1], std::memory_order_relaxed);
-        diagnosticLearnedProfileValid.store(learnedProfile.isValid, std::memory_order_relaxed);
+        diagnosticLearnedProfileValid.store(isMasterMode ? learnedProfile.isValid
+            : learnedProfile.hasSeparateStereoProfile ? learnedProfile.stereoProfileValid : learnedProfile.isValid,
+            std::memory_order_relaxed);
+#endif
 
         smoothedTiltDb.setTargetValue(juce::jlimit(-6.0f, 6.0f, tiltDb));
 
         float* left = buffer.getWritePointer(0);
         float* right = numChannels > 1 ? buffer.getWritePointer(1) : nullptr;
 
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         double sideInputPower = 0.0;
         double sideAfterLowPower = 0.0;
         double sideAfterHighPower = 0.0;
@@ -576,6 +622,7 @@ public:
         std::array<double, numDiagnosticBands> midOutputBandPower{};
         std::array<double, numDiagnosticBands> sideInputBandPower{};
         std::array<double, numDiagnosticBands> sideOutputBandPower{};
+#endif
 
         for (int i = 0; i < numSamples; ++i)
         {
@@ -587,6 +634,7 @@ public:
 
             const float l = left[i];
             const float r = right != nullptr ? right[i] : l;
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
             const float inputMid = 0.5f * (l + r);
             const float inputSide = right != nullptr ? 0.5f * (l - r) : 0.0f;
 
@@ -599,6 +647,7 @@ public:
                 midInputBandPower[index] += static_cast<double>(midBand) * midBand;
                 sideInputBandPower[index] += static_cast<double>(sideBand) * sideBand;
             }
+#endif
 
             float processedLeft = l;
             float processedRight = r;
@@ -612,6 +661,7 @@ public:
             }
             float mid = 0.5f * (processedLeft + processedRight);
             float side = right != nullptr ? 0.5f * (processedLeft - processedRight) : 0.0f;
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
             tonalMeasurement->pushSample(inputMid, inputSide, mid, side);
 
             // Measure Mid after the common stereo Match EQ, before Stereo Match and Tilt.
@@ -621,22 +671,28 @@ public:
                 const float midBand = midBandOutputMonitors[index].processSample(mid);
                 midOutputBandPower[index] += static_cast<double>(midBand) * midBand;
             }
+#endif
 
             if (right != nullptr)
             {
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
                 sideInputPower += static_cast<double>(side) * side;
                 const float lowBandInput = lowBandInputMonitor.processSample(side);
                 const float highBandInput = highBandInputMonitor.processSample(side);
                 lowBandInputPower += static_cast<double>(lowBandInput) * lowBandInput;
                 highBandInputPower += static_cast<double>(highBandInput) * highBandInput;
+#endif
 
                 side = sideLowShelf.processSample(side);
                 for (size_t filter = 0; filter < stereoPeakFilters.size(); ++filter)
                     if (stereoShapeActive(static_cast<int>(filter) + 1))
                         side = stereoPeakFilters[filter].processSample(side);
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
                 sideAfterLowPower += static_cast<double>(side) * side;
+#endif
                 side = sideHighShelf.processSample(side);
                 side *= stereoBroadbandGain.getNextValue();
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
                 sideAfterHighPower += static_cast<double>(side) * side;
 
                 // Measure Side after the complete Stereo Match chain, before optional Tilt.
@@ -651,6 +707,7 @@ public:
                 const float highBandOutput = highBandOutputMonitor.processSample(side);
                 lowBandOutputPower += static_cast<double>(lowBandOutput) * lowBandOutput;
                 highBandOutputPower += static_cast<double>(highBandOutput) * highBandOutput;
+#endif
             }
 
             if (std::abs(currentTiltDb) > 0.02f)
@@ -671,6 +728,7 @@ public:
             }
         }
 
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         // Publish smoothed real-signal measurements for low (110 Hz), mid (1 kHz)
         // and high (8 kHz). These monitor filters run in parallel and never affect audio.
         constexpr float diagnosticSmoothing = 0.12f;
@@ -749,6 +807,7 @@ public:
             diagnosticHasSideSignal.store(false, std::memory_order_relaxed);
         }
         tonalMeasurement->endBlock();
+#endif
     }
 
 private:
@@ -783,7 +842,10 @@ private:
             const auto stereoRevision = stereoContextRevision.load(std::memory_order_acquire);
             if (needsPeriodicControl || revision != processedRevision
                 || stereoRevision != processedStereoRevision
-                || trackDiagnosticsClearRequested.load(std::memory_order_acquire))
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
+                || trackDiagnosticsClearRequested.load(std::memory_order_acquire)
+#endif
+                )
             {
                 const bool trackPending = computeTrackControlStep();
                 const bool stereoPending = computeStereoControlStep();
@@ -816,45 +878,53 @@ private:
 
     void publishStereoContext(const AudioAnalyzer::SpectralProfile& learned,
                               const ProfileManager::ReferenceProfile& reference,
-                              float amount, bool learning) noexcept
+                              float amount, bool learning, bool master) noexcept
     {
         amount = std::isfinite(amount) ? juce::jlimit(0.0f, 100.0f, amount) : 0.0f;
+        const bool separate = !master && learned.hasSeparateStereoProfile;
+        const bool valid = separate ? learned.stereoProfileValid : learned.isValid;
+        const bool hasEnergy = separate ? learned.stereoProfileHasSideEnergy : learned.hasSideEnergy;
+        const auto& width = separate ? learned.stereoWidthDb : learned.widthDb;
+        const auto& energy = separate ? learned.stereoSideEnergyDb : learned.sideEnergyDb;
+        const auto& source = separate ? learned.stereoSourceDb : learned.stereoDb;
         if (stereoAudioInitialised && stereoAudioAmount == amount && stereoAudioLearning == learning
-            && stereoAudioValid == learned.isValid && stereoAudioProfileRevision == learned.revision
-            && stereoAudioHasEnergy == learned.hasSideEnergy
-            && sameStereoArray(stereoAudioWidth, learned.widthDb)
+            && stereoAudioValid == valid
+            && stereoAudioHasEnergy == hasEnergy
+            && sameStereoArray(stereoAudioWidth, width)
             && sameStereoArray(stereoAudioReference, reference.targetWidthDb)
-            && sameStereoArray(stereoAudioEnergy, learned.sideEnergyDb)
-            && sameStereoArray(stereoAudioShape, learned.stereoDb))
+            && sameStereoArray(stereoAudioEnergy, energy)
+            && sameStereoArray(stereoAudioShape, source))
             return;
         const auto sequence = beginSeqWrite(stereoContextSequence);
         for (size_t band = 0; band < learned.widthDb.size(); ++band)
         {
-            stereoLearnedWidth[band].store(learned.widthDb[band], std::memory_order_relaxed);
+            stereoLearnedWidth[band].store(width[band], std::memory_order_relaxed);
             stereoReferenceWidth[band].store(reference.targetWidthDb[band], std::memory_order_relaxed);
-            stereoSideEnergy[band].store(learned.sideEnergyDb[band], std::memory_order_relaxed);
-            stereoSourceShape[band].store(learned.stereoDb[band], std::memory_order_relaxed);
+            stereoSideEnergy[band].store(energy[band], std::memory_order_relaxed);
+            stereoSourceShape[band].store(source[band], std::memory_order_relaxed);
         }
-        stereoContextValid.store(learned.isValid, std::memory_order_relaxed);
+        stereoContextValid.store(valid, std::memory_order_relaxed);
         stereoContextLearning.store(learning, std::memory_order_relaxed);
-        stereoContextHasEnergy.store(learned.hasSideEnergy, std::memory_order_relaxed);
+        stereoContextHasEnergy.store(hasEnergy, std::memory_order_relaxed);
         stereoContextAmount.store(amount, std::memory_order_relaxed);
         stereoContextRevision.fetch_add(1u, std::memory_order_relaxed);
         endSeqWrite(stereoContextSequence, sequence);
         stereoAudioInitialised = true;
-        stereoAudioWidth = learned.widthDb;
+        stereoAudioWidth = width;
         stereoAudioReference = reference.targetWidthDb;
-        stereoAudioEnergy = learned.sideEnergyDb;
-        stereoAudioShape = learned.stereoDb;
-        stereoAudioHasEnergy = learned.hasSideEnergy;
+        stereoAudioEnergy = energy;
+        stereoAudioShape = source;
+        stereoAudioHasEnergy = hasEnergy;
         stereoAudioProfileRevision = learned.revision;
         stereoAudioAmount = amount;
         stereoAudioLearning = learning;
-        stereoAudioValid = learned.isValid;
-        if (!learned.isValid || amount <= 0.0f)
+        stereoAudioValid = valid;
+        if (!valid || amount <= 0.0f)
         {
             stereoTargetGains.fill(0.0f);
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
             stereoAudioSummary.fill(0.0f);
+#endif
         }
     }
 
@@ -875,13 +945,17 @@ private:
         for (size_t i = 0; i < gains.size(); ++i)
             gains[i] = stereoPublishedGains[i].load(std::memory_order_relaxed);
         const auto revision = stereoPublishedRevision.load(std::memory_order_relaxed);
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         const std::array<float, 2> summary{ stereoPublishedSummary[0].load(std::memory_order_relaxed),
             stereoPublishedSummary[1].load(std::memory_order_relaxed) };
+#endif
         if (endSeqRead(stereoTargetSequence, before)
             && revision == stereoContextRevision.load(std::memory_order_relaxed))
         {
             stereoTargetGains = gains;
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
             stereoAudioSummary = summary;
+#endif
         }
         if (stereoAudioBroadbandDb != stereoTargetGains.back())
         {
@@ -1149,6 +1223,7 @@ private:
         auto gains = stereoSolverGains;
         constrainStereoSolution(gains);
         if (revision != stereoContextRevision.load(std::memory_order_acquire)) return false;
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         std::array<float, 2> summary{ gains.back(), gains.back() };
         for (int shape = 0; shape < stereoShapes; ++shape)
         {
@@ -1156,10 +1231,13 @@ private:
             setStereoShape(filter, shape, gains[static_cast<size_t>(shape)]);
             for (size_t i = 0; i < summary.size(); ++i) summary[i] += filter.getMagnitudeDb(stereoSummaryProbes[i]);
         }
+#endif
         const auto sequence = beginSeqWrite(stereoTargetSequence);
         for (size_t i = 0; i < gains.size(); ++i)
             stereoPublishedGains[i].store(gains[i], std::memory_order_relaxed);
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         for (size_t i = 0; i < summary.size(); ++i) stereoPublishedSummary[i].store(summary[i], std::memory_order_relaxed);
+#endif
         stereoPublishedRevision.store(revision, std::memory_order_relaxed);
         stereoPublishedSettled.store(stereoSolverStep < 0.015625f, std::memory_order_relaxed);
         endSeqWrite(stereoTargetSequence, sequence);
@@ -1224,6 +1302,10 @@ private:
             || trackAudioContextLearnedRevision != learnedProfile.revision
             || !arraysEqual(trackAudioContextLearnedStereo, learnedStereo)
             || !arraysEqual(trackAudioContextReferenceStereo, referenceStereo);
+        const bool learnedProfileChanged = trackAudioContextInitialised && learnedProfile.isValid
+            && (!trackAudioContextLearnedValid
+                || trackAudioContextLearnedRevision != learnedProfile.revision
+                || !arraysEqual(trackAudioContextLearnedStereo, learnedStereo));
         const bool amountChanged = !trackAudioContextInitialised
             || std::abs(trackAudioContextMatchAmountPct - matchAmountPct) > 0.0001f;
         const bool learnStateChanged = !trackAudioContextInitialised
@@ -1231,6 +1313,14 @@ private:
 
         if (!structuralChange && !amountChanged && !learnStateChanged)
             return;
+
+        if (resetRequested || isMasterMode)
+            trackProfileTargetPending = false;
+        if (learnedProfileChanged)
+        {
+            trackProfileTransitionActive = true;
+            trackProfileTargetPending = !isMasterMode;
+        }
 
         // Only this (audio) thread writes the context, epoch and revision.
         const auto sequence = beginSeqWrite(trackContextSequence);
@@ -1350,7 +1440,9 @@ private:
         const auto before = targetSequence.load(std::memory_order_acquire);
         if ((before & 1u) != 0u)
         {
-            if (trackAudioTargetEpoch != expectedEpoch)
+            // Keep the old Track correction until the control thread publishes
+            // its first target for the newly learned profile.
+            if (trackAudioTargetEpoch != expectedEpoch && !trackProfileTargetPending)
                 targetStereoGainDb.fill(0.0f);
             return;
         }
@@ -1365,13 +1457,14 @@ private:
         if (!endSeqRead(targetSequence, before)
             || publishedEpoch != expectedEpoch || publishedRevision != expectedRevision)
         {
-            if (trackAudioTargetEpoch != expectedEpoch)
+            if (trackAudioTargetEpoch != expectedEpoch && !trackProfileTargetPending)
                 targetStereoGainDb.fill(0.0f);
             return;
         }
 
         targetStereoGainDb = snapshot;
         trackAudioTargetEpoch = publishedEpoch;
+        trackProfileTargetPending = false;
     }
 
     float trackMinimumGainDb(size_t index) const noexcept
@@ -1395,7 +1488,9 @@ private:
         {
             const auto index = static_cast<size_t>(band);
             targetGainDb[index].store(juce::jlimit(trackMinimumGainDb(index), 15.0f, gains[index]), std::memory_order_relaxed);
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
             diagnosticRequestedStereoGainDb[index].store(gains[index], std::memory_order_relaxed);
+#endif
         }
         targetEpoch.store(epoch, std::memory_order_relaxed);
         targetRevision.store(revision, std::memory_order_relaxed);
@@ -1664,6 +1759,7 @@ private:
         return true;
     }
 
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
     // Fixed word layout of one band in the diagnostic snapshot. Words are
     // atomics so that a reader racing the writer is never a data race; the
     // sequence counter then rejects a torn copy.
@@ -1792,6 +1888,7 @@ private:
                              normalisedResponse[index] - previousUpper[index])
                 : 0.0f;
     }
+#endif
 
     void lockTrackBand(size_t index, float response) noexcept
     {
@@ -1804,10 +1901,12 @@ private:
 
     bool computeTrackControlStep()
     {
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         if (trackDiagnosticsClearRequested.exchange(false, std::memory_order_acq_rel))
             clearTrackDiagnostics();
+#endif
 
-        std::array<float, numBands> learned{}, reference{}, applied{}, raw{}, response{};
+        std::array<float, numBands> learned{}, reference{}, applied{};
         std::array<float, AudioAnalyzer::spectralGroups> groupBin{}, groupWeight{};
         bool valid = false, master = false, learning = false, hasGroupWeights = false;
         float amount = 0.0f, groupSampleRate = 0.0f;
@@ -1818,19 +1917,24 @@ private:
                               epoch, revision) || !readAppliedTrackGains(applied))
             return true;
 
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
+        std::array<float, numBands> raw{}, response{};
         calculateResponse(applied, raw, response);
         for (size_t i = 0; i < applied.size(); ++i)
             diagnosticAppliedStereoResponseDb[i].store(raw[i], std::memory_order_relaxed);
         diagnosticMatchEqLrResponseDifferenceDb.store(0.0f, std::memory_order_relaxed);
+#endif
         if (master || learning)
             return false;
         if (!valid)
         {
             std::array<float, numBands> neutral{};
             publishTargetSnapshot(neutral, epoch, revision);
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
             resetTrackDriftDiagnostics();
             std::array<TrackBandDiagnostics, numBands> inactive{};
             publishTrackDiagnosticsSnapshot(inactive, epoch, revision, amount);
+#endif
             jointSolverInitialised = false;
             weightedNodeCount = 0;
             return false;
@@ -1986,14 +2090,19 @@ private:
         }
 
         publishTargetSnapshot(jointSolverGains, epoch, revision);
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         std::array<TrackBandDiagnostics, numBands> diagnostics{};
+#endif
         bool smoothing = false;
-        for (size_t i = 0; i < diagnostics.size(); ++i)
+        for (size_t i = 0; i < jointSolverGains.size(); ++i)
         {
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
             auto& d = diagnostics[i];
             const bool limited = jointSolverGains[i] <= trackMinimumGainDb(i) + 0.001f
                 || jointSolverGains[i] >= (hasSignal[i] ? 15.0f : 0.0f) - 0.001f;
+#endif
             const bool bandSmoothing = std::abs(applied[i] - jointSolverGains[i]) > 0.02f;
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
             d.status = static_cast<int>(!hasSignal[i] ? TrackBandStatus::Inactive
                 : limited ? TrackBandStatus::GainLimited
                 : std::abs(target[i] - jointSolverResponse[i]) <= 0.1f ? TrackBandStatus::HeldAtAmount
@@ -2004,10 +2113,13 @@ private:
             d.normalisedResponseDb = jointSolverResponse[i];
             d.activeTargetDb = target[i];
             d.residualDb = target[i] - jointSolverResponse[i];
+#endif
             smoothing = smoothing || bandSmoothing;
         }
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
         if (trackDiagnosticsPublishDue(epoch))
             publishTrackDiagnosticsSnapshot(diagnostics, epoch, revision, amount);
+#endif
         return jointSolverStepDb >= minimumStepDb || smoothing
             || (scale > 0.000001f && jointSolverBandCursor != 0);
     }
@@ -2369,6 +2481,8 @@ private:
     {
         constexpr float bandQ = 3.6f;
         const bool forceCoefficients = immediate || coefficientsInvalidated;
+        const float gainSmoothingAlpha = trackProfileTransitionActive
+            ? profileTransitionAlpha : coeffSmoothingAlpha;
 
         bool gainsChanged = forceCoefficients;
         for (int b = 0; b < numBands; ++b)
@@ -2378,7 +2492,7 @@ private:
             if (immediate)
                 smoothedStereoGainDb[idx] = targetStereoGainDb[idx];
             else
-                smoothedStereoGainDb[idx] += coeffSmoothingAlpha *
+                smoothedStereoGainDb[idx] += gainSmoothingAlpha *
                     (targetStereoGainDb[idx] - smoothedStereoGainDb[idx]);
 
             if (forceCoefficients || previous != smoothedStereoGainDb[idx])
@@ -2388,6 +2502,17 @@ private:
                                              bandQ, smoothedStereoGainDb[idx]);
                 rightMatchFilters[idx].copyCoefficientsFrom(leftMatchFilters[idx]);
             }
+        }
+
+        if (trackProfileTransitionActive && !trackProfileTargetPending)
+        {
+            bool settled = true;
+            for (int band = 0; band < numBands; ++band)
+                settled = settled
+                    && std::abs(targetStereoGainDb[static_cast<size_t>(band)]
+                                - smoothedStereoGainDb[static_cast<size_t>(band)]) <= 0.02f;
+            if (settled)
+                trackProfileTransitionActive = false;
         }
 
         if (gainsChanged)
@@ -2436,13 +2561,18 @@ private:
     int samplesUntilUpdate = 0;
     bool coefficientsInvalidated = true;
     float coeffSmoothingAlpha = 0.18f;
+    float profileTransitionAlpha = 0.0f;
+    bool trackProfileTransitionActive = false;
+    bool trackProfileTargetPending = false;
     float currentTiltDb = 0.0f;
 
     std::array<float, stereoShapes> stereoCos{}, stereoSin{};
     std::array<ProbeTrigonometry, numBands * 3> stereoLimitProbes{};
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
     std::array<ProbeTrigonometry, 2> stereoSummaryProbes{};
     std::array<std::atomic<float>, 2> stereoPublishedSummary{};
     std::array<float, 2> stereoAudioSummary{};
+#endif
     float stereoSmoothingAlpha = 0.0f;
     float stereoAudioBroadbandDb = 0.0f;
     StereoGains stereoTargetGains{}, stereoSmoothedGains{};
@@ -2544,6 +2674,7 @@ private:
     std::array<float, numBands> trackBlockerTargetAtBlock{};
     std::array<float, numBands> trackErrorAtBlock{};
 
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
     // Track diagnostic snapshot (seqlock; single writer, see publishTrackDiagnosticsSnapshot).
     std::atomic<uint64_t> trackDiagnosticSequence{ 0u };
     std::atomic<uint64_t> trackDiagnosticUpdate{ 0u };
@@ -2577,10 +2708,14 @@ private:
     std::atomic<bool> diagnosticHasHighBandSignal{ false };
     float smoothedLowBandRatio = 1.0f;
     float smoothedHighBandRatio = 1.0f;
+#endif
 
     std::array<float, numBands> targetStereoGainDb{};
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
     std::unique_ptr<TonalMeasurement> tonalMeasurement = std::make_unique<TonalMeasurement>();
+#endif
     std::array<float, numBands> smoothedStereoGainDb{};
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
     std::array<std::atomic<float>, numBands> diagnosticSourceStereoDb{};
     std::array<std::atomic<float>, numBands> diagnosticReferenceStereoDb{};
     std::array<std::atomic<float>, numBands> diagnosticDifferenceStereoDb{};
@@ -2595,6 +2730,7 @@ private:
     std::array<float, numDiagnosticBands> smoothedSideInputPower{};
     std::array<float, numDiagnosticBands> smoothedSideOutputPower{};
     bool diagnosticPowerInitialized = false;
+#endif
     float targetSideLowGainDb = 0.0f;
     float targetSideHighGainDb = 0.0f;
     float smoothedSideLowGainDb = 0.0f;
@@ -2604,6 +2740,7 @@ private:
     std::array<Biquad, numBands> rightMatchFilters;
     Biquad sideLowShelf;
     Biquad sideHighShelf;
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
     Biquad lowBandInputMonitor;
     Biquad lowBandOutputMonitor;
     Biquad highBandInputMonitor;
@@ -2612,6 +2749,7 @@ private:
     std::array<Biquad, numDiagnosticBands> midBandOutputMonitors;
     std::array<Biquad, numDiagnosticBands> sideBandInputMonitors;
     std::array<Biquad, numDiagnosticBands> sideBandOutputMonitors;
+#endif
     Biquad tiltLowMid;
     Biquad tiltHighMid;
     Biquad tiltLowSide;

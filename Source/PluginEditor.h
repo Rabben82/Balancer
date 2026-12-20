@@ -4,45 +4,7 @@
 #include "PluginProcessor.h"
 #include "BalancerLookAndFeel.h"
 #include "ProfileCreatorComponent.h"
-
-// Test diagnostics: per-band Track Match controller state, drawn as an opaque
-// table so nothing underneath shows through and scrolling is preserved.
-class TrackDiagnosticsTable : public juce::Component
-{
-public:
-	static constexpr int numBands = AudioAnalyzer::numBands;
-	static constexpr int rowHeight = 13;
-	static constexpr int headerRows = 10;
-
-	struct Data
-	{
-		MatchProcessor::TrackDiagnosticsSnapshot snapshot;
-		TonalMeasurement::Snapshot measurement;
-		bool valid = false;          // at least one consistent snapshot has been read
-		uint32_t failedReads = 0;    // reads that found no consistent snapshot
-
-		bool operator==(const Data&) const = default;
-	};
-
-	TrackDiagnosticsTable() { setOpaque(true); }
-
-	static int getContentHeight() noexcept { return (headerRows + 2 * numBands) * rowHeight + 8; }
-
-	const Data& getData() const noexcept { return data; }
-
-	void setData(const Data& newData)
-	{
-		if (newData == data)
-			return;
-		data = newData;
-		repaint();
-	}
-
-	void paint(juce::Graphics& g) override;
-
-private:
-	Data data;
-};
+#include <utility>
 
 class BalancerAudioProcessorEditor : public juce::AudioProcessorEditor,
 	private juce::Timer
@@ -56,13 +18,23 @@ public:
 	void resized() override;
 
 private:
+#if defined(BALANCER_ENABLE_DIAGNOSTICS)
+	friend struct ProfileSelectionTestAccess;
+#endif
 	void timerCallback() override;
 	void updateProfileList();
+	void updateLearnControls();
 	void handleLearnClicked();
+	bool canChangeLearnMode() const;
+	juce::PopupMenu createLearnModeMenu() const;
+	void showLearnModeMenu();
+	void applyLearnModeSelection(int);
+	void handleFinishLearnClicked();
 	void handleProfileCreatorClicked();
 	void handleABClicked();
 	void handleBypassClicked();
-	void updateTrackDiagnosticsView();
+	std::pair<juce::String, juce::String> getLearnStatusText() const;
+	juce::Rectangle<int> getLearnTextBounds(const juce::String&, const juce::Font&) const;
 
 	BalancerAudioProcessor& audioProcessor;
 	BalancerLookAndFeel balancerLookAndFeel;
@@ -77,9 +49,23 @@ private:
 	juce::ComboBox   profileComboBox;
 	juce::TextButton prevProfileButton{ "<" };
 	juce::TextButton nextProfileButton{ ">" };
-	juce::TextButton learnButton{ "" };
+	class LearnButton : public juce::TextButton
+	{
+	public:
+		std::function<void()> onShowMenu;
+		bool menuOpen = false;
+		void mouseDown(const juce::MouseEvent&) override;
+		void mouseUp(const juce::MouseEvent&) override;
+		bool keyPressed(const juce::KeyPress&) override;
+		std::unique_ptr<juce::AccessibilityHandler> createAccessibilityHandler() override;
+	private:
+		bool popupGesture = false;
+	};
+	LearnButton learnButton;
+	juce::TextButton finishLearnButton{ juce::String::charToString(0x2713) };
 	juce::TextButton profileCreatorButton{ "PROFILE CREATOR" };
 	ProfileCreatorComponent profileCreatorComponent;
+	juce::TooltipWindow tooltipWindow{ this, 600 };
 
 	// Huvudrattar
 	juce::Slider matchSlider;
@@ -93,16 +79,9 @@ private:
 	// Värdeetiketter
 	juce::Label matchValueLabel;
 	juce::Label stereoMatchValueLabel;
-	juce::Label stereoDiagnosticLabel;
 	juce::Label tiltValueLabel;
 	juce::Label outputValueLabel;
 	juce::Label autoGainStatusLabel;
-
-	// Test diagnostics: per-band Track Match controller state.
-	juce::TextButton trackDiagnosticsButton{ "DIAG" };
-	juce::Viewport trackDiagnosticsView;
-	TrackDiagnosticsTable trackDiagnosticsTable;
-	int trackDiagnosticsTicks = 0;
 
 	// APVTS Attachments
 	std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> matchAttachment;
@@ -114,13 +93,17 @@ private:
 
 	// UI-tillstånd
 	bool isMasterMode = false;
+	int displayedProfileIndex = 0;
+	bool fullLearnSelected = false;
 	bool isBypassed = false;
 	bool isStateA = true;
 
-	enum class LearnState { Idle, Listening, Learned, Failed, FailedOverrun };
+	enum class LearnState { Idle, Listening, Learned, Failed, FailedOverrun, FailedInvalidData };
 	LearnState learnState = LearnState::Idle;
 	float learnProgress = 0.0f;
+	double learnActiveSeconds = 0.0;
 	int learnFailureTicks = 0;
+	int learnCancelTooLateTicks = 0;
 	float animPhase = 0.0f;
 
 	float inMeterLevelL = 0.0f;

@@ -75,10 +75,14 @@ if(BALANCER_BUILD_TESTS)
     enable_testing()
     juce_add_console_app(BalancerTests PRODUCT_NAME "BalancerTests")
     juce_generate_juce_header(BalancerTests)
-    target_sources(BalancerTests PRIVATE Tests/TrackDiagnosticsTests.cpp Tests/TonalMeasurementTests.cpp)
+    target_sources(BalancerTests PRIVATE
+        Tests/TrackDiagnosticsTests.cpp Tests/TonalMeasurementTests.cpp Tests/ProfileSelectionTests.cpp
+        Source/PluginProcessor.cpp Source/PluginEditor.cpp)
     target_include_directories(BalancerTests PRIVATE Source/DSP)
     target_compile_features(BalancerTests PRIVATE cxx_std_20)
-    target_compile_definitions(BalancerTests PRIVATE JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0)
+    target_compile_definitions(BalancerTests PRIVATE
+        JUCE_USE_CURL=0 JUCE_WEB_BROWSER=0 BALANCER_ENABLE_DIAGNOSTICS=1
+        BALANCER_ENABLE_TRACK_CUT_TEST_HOOK=1 JucePlugin_Name="Balancer")
     target_link_libraries(BalancerTests
         PRIVATE
             juce::juce_audio_utils
